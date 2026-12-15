@@ -1,0 +1,88 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { build } from 'esbuild'
+import { Miniflare, convertV4MiniflareOptions, Response } from 'miniflare'
+
+test('Worker and D1: login, refresh over a mocked network, scheduled run and 429', async (t) => {
+  const { outputFiles } = await build({
+    entryPoints: ['src/worker.js'],
+    bundle: true,
+    write: false,
+    format: 'esm',
+    platform: 'browser',
+  })
+  const origin = 'https://dashboard.example.org'
+  const password = crypto.randomUUID()
+  const yaml = 'proxies:\n  - {name: fixture, type: ss, server: example.org, port: 443}'
+  const calls = []
+  const mf = new Miniflare(
+    convertV4MiniflareOptions({
+      cf: false,
+      workers: [
+        {
+          name: 'main',
+          modules: true,
+          script: outputFiles[0].text,
+          compatibilityDate: '2026-09-01',
+          bindings: { ADMIN_PASSWORD: password },
+          d1Databases: ['DB'],
+          outboundService(request) {
+            calls.push([request.url, request.headers.get('user-agent')])
+            if (calls.length === 1) return new Response(yaml)
+            if (calls.length === 2) return new Response(btoa('ss://sample'))
+            return new Response('', { status: 429 })
+          },
+        },
+      ],
+    }),
+  )
+  t.after(() => mf.dispose())
+  let cookie = ''
+  async function post(action, value = {}) {
+    const response = await mf.dispatchFetch(origin + '/api/' + action, {
+      method: 'POST',
+      headers: { Origin: origin, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify(value),
+    })
+    if (action === 'login') cookie = response.headers.get('Set-Cookie')?.split(';')[0]
+    const result = await response.json()
+    assert.equal(response.status, 200, result.error)
+    return result
+  }
+  await post('login', { password })
+  await post('save', {
+    name: 'Test',
+    enabled: true,
+    source: 'https://feed.example.org/public#label',
+    ua: { clash: '', shadowrocket: '' },
+    interval: 360,
+  })
+  async function waitForLog(n) {
+    for (let i = 0; i < 60; i++) {
+      const logs = await post('logs')
+      if (logs.length >= n) return logs[0]
+      await new Promise((r) => setTimeout(r, 50))
+    }
+    assert.fail('Timed out waiting for a refresh')
+  }
+  assert.equal((await waitForLog(1)).error, null)
+  const [feed] = (await post('state')).items
+  const url = origin + '/sub/' + feed.token
+  assert.equal(await (await mf.dispatchFetch(url)).text(), yaml)
+  const db = await mf.getD1Database('DB')
+  await db.prepare('DELETE FROM cooldowns').run()
+  const worker = await mf.getWorker('main')
+  await worker.scheduled({ cron: '* * * * *' })
+  assert.equal((await waitForLog(2)).error, null)
+  assert.equal(
+    await (await mf.dispatchFetch(url, { headers: { 'User-Agent': 'Shadowrocket' } })).text(),
+    btoa('ss://sample'),
+  )
+  assert.equal(calls[0][0], 'https://feed.example.org/public')
+  assert.match(calls[0][1], /mihomo/)
+  assert.match(calls[1][1], /Shadowrocket/)
+  await db.prepare('DELETE FROM cooldowns').run()
+  await post('refresh', { id: feed.id, kind: 'clash' })
+  assert.match((await waitForLog(3)).error, /429/)
+  assert.equal(await (await mf.dispatchFetch(url)).text(), yaml)
+})

@@ -1,0 +1,24 @@
+{
+  "name": "ovo-sub",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "test": "node --test",
+    "check": "node --check public/app.js && npm test && wrangler deploy --dry-run",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261208.1",
+    "wrangler": "4.173.1"
+  },
+  "dependencies": {
+    "js-yaml": "4.3.3",
+    "uqr": "0.1.3"
+  }
+}
