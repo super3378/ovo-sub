@@ -186,8 +186,13 @@ function schedule() {
             schedule()
           })
       },
-      data.items.some((f) => f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() + 45000))
-        ? 5000
+      data.items.some(
+        (f) =>
+          f.enabled &&
+          !(f.limitedUntil > Date.now() + 45000) &&
+          f.versions.some((v) => v.lease > Date.now() || (v.due != null && v.due <= Date.now() + 45000)),
+      )
+        ? 2000
         : 45000,
     )
 }
@@ -225,6 +230,8 @@ function status(f) {
   const a = f.versions
   if (!f.enabled) return ['off', '已停用']
   if (a.some((v) => v.lease > Date.now())) return ['wait', '刷新中']
+  if (f.limitedUntil > Date.now() && a.some((v) => v.due != null && v.due <= f.limitedUntil + 1000))
+    return ['wait', '上游限流']
   if (a.some((v) => v.pendingUa)) return ['wait', '匹配 UA 中']
   if (a.some((v) => v.error && v.failures))
     return ['bad', a.every((v) => v.error && v.failures) ? '刷新失败' : '部分失败']
@@ -421,7 +428,7 @@ function editor(
       $('#testKind').value = keys.find((k) => $('#on' + k).checked) || ''
     $('[data-act=test]').textContent = remote ? '测试获取' : '检查内容'
     $('#testNote').textContent = remote
-      ? '仅测试所选版本。保存后自动匹配 UA，同一来源至少间隔 45 秒。'
+      ? '仅测试所选版本。保存后自动匹配 UA，同一域名的请求至少间隔 3.5 秒。'
       : '仅检查内容，不保存。原样托管不保证客户端兼容。'
     $('#report').textContent = ''
   }
@@ -558,7 +565,7 @@ function detailBody(f) {
   const queued = f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() && v.lease <= Date.now())
   return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示统一链接二维码')}${button('copy', '复制统一链接', 'copy', 'primary')}</div>
  <small class="meta">${f.mode === 'convert' ? '自动转换' : '原样托管'} · ${localFeed(f) ? '编辑订阅可替换内容' : '按客户端分发'}</small>
- ${queued ? '<small style="margin-top:12px">定时任务每分钟处理一个版本，同一来源至少间隔 45 秒。状态会自动更新，无需重复刷新。</small>' : ''}
+ ${f.enabled && f.limitedUntil > Date.now() ? `<div class="note">上游限流，${date(f.limitedUntil)} 后可继续刷新。已有缓存仍可使用。</div>` : queued ? '<small class="meta">不同域名并行刷新，同一域名的请求至少间隔 3.5 秒。状态会自动更新。</small>' : ''}
  <div class="versions">${f.versions
    .map(
      (
@@ -577,9 +584,11 @@ function detailBody(f) {
            f.enabled
              ? v.lease > Date.now()
                ? '刷新中'
-               : v.due && v.due <= Date.now()
-                 ? '已排队'
-                 : date(v.due)
+               : f.limitedUntil > Date.now() && v.due != null && v.due < f.limitedUntil
+                 ? date(f.limitedUntil)
+                 : v.due && v.due <= Date.now()
+                   ? '已排队'
+                   : date(v.due)
              : '已暂停',
          ],
        ]),
@@ -749,9 +758,16 @@ async function handle(b) {
     case 'refresh':
     case 'refreshAll':
       await api('refresh', { id, kind })
-      modal.close()
       await sync()
-      toast('已加入刷新队列，将按来源依次更新')
+      toast(
+        id && get(id)?.limitedUntil > Date.now()
+          ? '上游限流，冷却结束后继续刷新'
+          : kind
+            ? '已请求刷新 ' + kinds[kind]
+            : id
+              ? '已请求刷新此订阅'
+              : '已请求并行刷新，状态会自动更新',
+      )
       break
     case 'copy': {
       const url = link(f, kind)

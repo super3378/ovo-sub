@@ -27,7 +27,7 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
           bindings: { ADMIN_PASSWORD: password },
           d1Databases: ['DB'],
           outboundService(request) {
-            calls.push([request.url, request.headers.get('user-agent')])
+            calls.push([request.url, request.headers.get('user-agent'), Date.now()])
             const htmlLabel = { headers: { 'Content-Type': 'text/html; charset=UTF-8' } }
             if (calls.length === 1) return new Response(yaml, htmlLabel)
             if (calls.length === 2) return new Response(btoa('ss://sample'), htmlLabel)
@@ -59,7 +59,7 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
     interval: 360,
   })
   async function waitForLog(n) {
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 160; i++) {
       const logs = await post('logs')
       if (logs.length >= n) return logs[0]
       await new Promise((r) => setTimeout(r, 50))
@@ -71,10 +71,9 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
   const url = origin + '/sub/' + feed.token
   assert.equal(await (await mf.dispatchFetch(url)).text(), yaml)
   const db = await mf.getD1Database('DB')
-  await db.prepare('DELETE FROM cooldowns').run()
-  const worker = await mf.getWorker('main')
-  await worker.scheduled({ cron: '* * * * *' })
+  // The same background task drains the second version without another cron tick.
   assert.equal((await waitForLog(2)).error, null)
+  assert.ok(calls[1][2] - calls[0][2] >= 3000)
   assert.equal(
     await (await mf.dispatchFetch(url, { headers: { 'User-Agent': 'Shadowrocket' } })).text(),
     btoa('ss://sample'),
@@ -116,4 +115,13 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
   await post('save', { ...local, mode: 'raw', id: item.id, rev: item.rev, content: 'new content' })
   assert.equal(await (await mf.dispatchFetch(base)).text(), 'new content')
   assert.equal(calls.length, 3)
+  // Pending jobs from an earlier deployment remain valid. A rate-limited domain stays paused.
+  const worker = await mf.getWorker('main')
+  await db.prepare('UPDATE variants SET due=0 WHERE feed=?').bind(feed.id).run()
+  await worker.scheduled({ cron: '* * * * *' })
+  assert.equal(calls.length, 3)
+  await db.prepare('DELETE FROM cooldowns').run()
+  await worker.scheduled({ cron: '* * * * *' })
+  assert.equal(calls.length, 4)
+  assert.equal(await (await mf.dispatchFetch(url)).text(), yaml)
 })

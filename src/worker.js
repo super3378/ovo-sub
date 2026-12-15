@@ -23,7 +23,9 @@ import {
   state,
   saveFeed,
   enqueue,
-  runOne,
+  runBatch,
+  reservation,
+  releaseHost,
   random,
   backup,
   restore,
@@ -155,8 +157,8 @@ async function admin(req, url, env, ctx) {
     401,
   )
   const data = await payload(['test', 'save', 'restore'].includes(action) ? 2097152 : 524288)
-  const kick = (id = '') =>
-    ctx.waitUntil(runOne(db, fetch, id).catch(() => console.warn('Refresh postponed until next tick')))
+  const kick = (id = '', kind = '') =>
+    ctx.waitUntil(runBatch(db, { id, kind }).catch(() => console.warn('Refresh postponed until next tick')))
   const id = data.id
   if (id != null) check(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id), '订阅编号无效')
   switch (action) {
@@ -192,13 +194,14 @@ async function admin(req, url, env, ctx) {
       }
       const address = target(c.override || c.source, url.hostname),
         host = new URL(address).hostname
-      await quota(db, 'probe:' + host, 1, 45000)
+      const started = Date.now(),
+        lock = started + reservation
       const result = await sql(
         db,
         'INSERT INTO cooldowns VALUES(?,?) ON CONFLICT(host) DO UPDATE SET until_ms=excluded.until_ms WHERE until_ms<=?',
         host,
-        now + 45000,
-        now,
+        lock,
+        started,
       ).run()
       check(result.meta.changes, '此来源仍在冷却，请稍后再试', 429)
       const match = id
@@ -211,16 +214,11 @@ async function admin(req, url, env, ctx) {
           ).first()
         : null
       const plan = agentPlan(c, kind, await settings(db), match || {})
+      const probeStart = Date.now()
       const { body, ...report } = await pull(address, kind, plan.ua, fetch, c.mode)
       report.ua = plan.ua
       if (report.mismatch && plan.next) report.error += '。保存后将自动尝试其他 UA'
-      if (report.cooldown)
-        await sql(
-          db,
-          'UPDATE cooldowns SET until_ms=? WHERE host=?',
-          Date.now() + report.cooldown,
-          host,
-        ).run()
+      await releaseHost(db, host, lock, probeStart, report.cooldown).run()
       return json(report)
     }
     case 'save': {
@@ -238,7 +236,7 @@ async function admin(req, url, env, ctx) {
         check(!isLocal(row.config), '本地内容请在编辑中替换')
       }
       await enqueue(db, id, data.kind)
-      kick(id)
+      kick(id, data.kind)
       break
     }
     case 'delete':
@@ -308,7 +306,7 @@ export default {
   async scheduled(event, env) {
     if (!env.DB || env.ADMIN_PASSWORD?.length < 12 || !env.ADMIN_PASSWORD) return
     await init(env.DB)
-    await runOne(env.DB)
+    await runBatch(env.DB, { scheduled: true })
     if (new Date(event.scheduledTime).getUTCMinutes() === 0) {
       const now = Date.now()
       await env.DB.batch([

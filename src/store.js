@@ -40,6 +40,9 @@ export async function init(db) {
 }
 export async function settings(db) {
   const row = await sql(db, 'SELECT * FROM settings WHERE id=1').first()
+  return readSettings(row)
+}
+function readSettings(row) {
   const cfg = row ? JSON.parse(row.data) : defaults
   return { ...cfg, agents: { ...defaults.agents, ...cfg.agents }, rev: row?.rev || '' }
 }
@@ -54,19 +57,24 @@ export async function getFeed(db, id, rev) {
   return { ...row, config: { ...JSON.parse(row.config), ...JSON.parse(row.input || '{}') } }
 }
 export async function state(db) {
-  const [feeds, variants] = await db.batch([
+  const [feeds, variants, locks] = await db.batch([
     sql(db, 'SELECT id,token,config,rev FROM feeds ORDER BY created DESC'),
     sql(
       db,
       'SELECT feed,kind,bytes,count,format,traffic,ok,attempt,error,failures,due,lease,m.base,m.winner,m.cursor FROM variants LEFT JOIN ua_match m USING(feed,kind)',
     ),
+    sql(db, 'SELECT host,until_ms FROM cooldowns WHERE until_ms>?', Date.now() + 60000),
   ])
+  const limits = new Map(locks.results.map((r) => [r.host, r.until_ms]))
   const cfg = await settings(db)
   return {
     settings: cfg,
     agents: defaults.agents,
     items: feeds.results.map((f) => {
       const c = JSON.parse(f.config)
+      const host = isLocal(c)
+        ? c.fileName || (c.origin === 'file' ? '上传文件' : '粘贴内容')
+        : new URL(c.override || c.source).hostname
       return {
         id: f.id,
         token: f.token,
@@ -76,9 +84,8 @@ export async function state(db) {
         interval: c.interval,
         origin: c.origin || 'remote',
         mode: c.mode || 'raw',
-        host: isLocal(c)
-          ? c.fileName || (c.origin === 'file' ? '上传文件' : '粘贴内容')
-          : new URL(c.override || c.source).hostname,
+        host,
+        limitedUntil: isLocal(c) ? null : limits.get(host) || null,
         versions: variants.results
           .filter((v) => v.feed === f.id)
           .map(({ base, winner, cursor, ...v }) => {
@@ -241,132 +248,230 @@ export async function enqueue(db, id, kind) {
   ).run()
 }
 
-// Claim one variant per tick. Both a per-origin quiet period and a lease survive restarts.
-export async function runOne(db, request = fetch, preferred = '') {
-  const now = Date.now()
-  const rows = await sql(
+// One upstream request at a time per hostname, including probes and other Workers.
+// The longer reservation protects a slow fetch, then shrinks to the normal spacing.
+export const spacing = 3500
+export const reservation = 20000
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+export function releaseHost(db, host, lock, started, cooldown) {
+  if (cooldown)
+    return sql(
+      db,
+      'INSERT INTO cooldowns VALUES(?,?) ON CONFLICT(host) DO UPDATE SET until_ms=max(until_ms,excluded.until_ms)',
+      host,
+      Date.now() + cooldown,
+    )
+  return sql(
     db,
-    `SELECT v.feed,v.kind,v.failures,f.config,f.rev,m.base,m.winner,m.cursor
- FROM variants v JOIN feeds f ON f.id=v.feed LEFT JOIN ua_match m ON m.feed=v.feed AND m.kind=v.kind
- WHERE f.enabled=1 AND coalesce(json_extract(f.config,'$.origin'),'remote')='remote' AND v.due<=? AND v.lease<=?
- ORDER BY (v.feed=?) DESC,v.due,v.rowid LIMIT 90`,
-    now,
-    now,
-    preferred,
-  ).all()
-  if (!rows.results.length) return
-  const blocked = new Set(
-    (await sql(db, 'SELECT host FROM cooldowns WHERE until_ms>?', now).all()).results.map((r) => r.host),
+    'UPDATE cooldowns SET until_ms=? WHERE host=? AND until_ms=?',
+    started + spacing,
+    host,
+    lock,
   )
-  const cfg = await settings(db)
-  for (const row of rows.results) {
-    const { feed, kind, rev } = row,
-      c = JSON.parse(row.config)
-    const url = target(c.override || c.source),
-      host = new URL(url).hostname
-    if (blocked.has(host)) continue
-    const ticket = random()
-    const [claim] = await db.batch([
-      sql(
-        db,
-        `UPDATE variants SET lease=?,ticket=? WHERE feed=? AND kind=? AND due<=? AND lease<=?
-    AND EXISTS(SELECT 1 FROM feeds WHERE id=? AND rev=? AND enabled=1)
+}
+
+function claim(db, job, now, lock) {
+  const { feed, kind, rev, host, ticket, attempt } = job
+  return [
+    sql(
+      db,
+      `UPDATE variants SET lease=?,ticket=? WHERE feed=? AND kind=? AND due<=? AND lease<=?
+    AND attempt IS ? AND EXISTS(SELECT 1 FROM feeds WHERE id=? AND rev=? AND enabled=1)
     AND NOT EXISTS(SELECT 1 FROM cooldowns WHERE host=? AND until_ms>?)`,
-        now + 60000,
-        ticket,
-        feed,
-        kind,
-        now,
-        now,
-        feed,
-        rev,
-        host,
-        now,
-      ),
-      sql(
-        db,
-        'INSERT OR REPLACE INTO cooldowns SELECT ?,? WHERE EXISTS(SELECT 1 FROM variants WHERE feed=? AND kind=? AND ticket=?)',
-        host,
-        now + 45000,
-        feed,
-        kind,
-        ticket,
-      ),
-    ])
-    if (!claim.meta.changes) continue
-    const plan = agentPlan(c, kind, cfg, row)
-    const result = await pull(url, kind, plan.ua, request, c.mode)
-    const matching = result.mismatch && plan.next
-    const at = Date.now(),
-      error = matching ? '格式不符，等待尝试其他 UA' : result.error || null,
-      failures = matching ? row.failures : error ? row.failures + 1 : 0
-    const retryIndex = failures > 0 ? (failures - 1) % (cfg.retries + 1) : 0
-    const retry = failures > 0 && retryIndex < cfg.retries
-    const delay = matching
-      ? 45000
-      : retry
-        ? Math.max(result.cooldown || 0, 300000 * 2 ** retryIndex)
-        : c.interval * 60000
-    const due = delay ? at + delay : null
-    const params = error ? [] : [result.body, result.size, result.count, result.format, result.traffic, at]
-    const ops = [
-      sql(
-        db,
-        `INSERT INTO events(feed,kind,time,elapsed,error,bytes,count)
-      SELECT feed,kind,?,?,?,?,? FROM variants WHERE feed=? AND kind=? AND ticket=?`,
-        at,
-        at - now,
-        error,
-        result.size ?? null,
-        result.count ?? null,
-        feed,
-        kind,
-        ticket,
-      ),
-      sql(
-        db,
-        'UPDATE variants SET ' +
-          (error ? '' : 'body=?,bytes=?,count=?,format=?,traffic=?,ok=?,') +
-          'attempt=?,error=?,failures=?,due=?,lease=0,ticket=NULL WHERE feed=? AND kind=? AND ticket=?',
-        ...params,
-        at,
-        error,
-        failures,
-        due,
-        feed,
-        kind,
-        ticket,
-      ),
-      sql(db, 'DELETE FROM events WHERE id <= (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET 500)'),
-    ]
-    if (!plan.manual)
-      ops.unshift(
-        sql(
-          db,
-          'INSERT OR REPLACE INTO ua_match(feed,kind,base,winner,cursor) SELECT feed,kind,?,?,? FROM variants WHERE feed=? AND kind=? AND ticket=?',
-          plan.base,
-          error ? plan.winner : plan.ua,
-          matching ? plan.index + 1 : 0,
-          feed,
-          kind,
-          ticket,
-        ),
-      )
-    if (result.cooldown) {
-      ops.push(sql(db, 'UPDATE cooldowns SET until_ms=? WHERE host=?', at + result.cooldown, host))
-      ops.push(
-        sql(
-          db,
-          'UPDATE variants SET due=? WHERE feed=? AND due<? AND lease=0',
-          at + result.cooldown,
-          feed,
-          at + result.cooldown,
-        ),
-      )
-    }
-    await db.batch(ops)
-    return
+      now + 60000,
+      ticket,
+      feed,
+      kind,
+      now,
+      now,
+      attempt,
+      feed,
+      rev,
+      host,
+      now,
+    ),
+    sql(
+      db,
+      'INSERT OR REPLACE INTO cooldowns SELECT ?,? WHERE EXISTS(SELECT 1 FROM variants WHERE feed=? AND kind=? AND ticket=?)',
+      host,
+      lock,
+      feed,
+      kind,
+      ticket,
+    ),
+  ]
+}
+
+// Manual requests are scoped to the selected version/feed. Cron also picks up
+// unfinished work after an interrupted request or a deployment.
+export async function runBatch(
+  db,
+  { id = '', kind = '', request = fetch, scheduled = false, limit = 20, wait = sleep } = {},
+) {
+  const deadline = Date.now() + (scheduled ? 43000 : 15500)
+  let remaining = 40,
+    count = 0
+  const filters = [
+    'f.enabled=1',
+    "coalesce(json_extract(f.config,'$.origin'),'remote')='remote'",
+    'v.lease<=?',
+    '(v.due<=? OR (m.cursor>0 AND v.due<=?))',
+  ]
+  const args = []
+  if (id) {
+    filters.push('v.feed=?')
+    args.push(id)
   }
+  if (kind) {
+    filters.push('v.kind=?')
+    args.push(kind)
+  }
+  const query = `SELECT v.feed,v.kind,v.attempt,v.due,v.failures,f.config,f.rev,m.base,m.winner,m.cursor
+ FROM variants v JOIN feeds f ON f.id=v.feed LEFT JOIN ua_match m ON m.feed=v.feed AND m.kind=v.kind
+ WHERE ${filters.join(' AND ')} ORDER BY v.due,v.rowid`
+  // Reserve room for the D1 calls, redirects, authentication and other admin work.
+  while (count < limit && remaining >= 6 && Date.now() <= deadline) {
+    const now = Date.now()
+    const [rows, locks, settingsRows] = await db.batch([
+      sql(db, query, now, now, now + spacing, ...args),
+      sql(db, 'SELECT host,until_ms FROM cooldowns WHERE until_ms>?', now),
+      sql(db, 'SELECT * FROM settings WHERE id=1'),
+    ])
+    remaining--
+    const cfg = readSettings(settingsRows.results[0])
+    const held = new Map(locks.results.map((r) => [r.host, r.until_ms]))
+    const byHost = new Map()
+    let busy = false
+    for (const row of rows.results) {
+      const c = JSON.parse(row.config)
+      const url = target(c.override || c.source),
+        host = new URL(url).hostname
+      if (byHost.has(host)) continue
+      const ready = Math.max(row.due, held.get(host) || 0)
+      if (ready > now + spacing && ready <= now + reservation) {
+        busy = true
+        continue
+      }
+      if (ready <= deadline) byHost.set(host, { ...row, c, url, host, ready, ticket: random() })
+    }
+    if (!byHost.size) {
+      // Another request or a probe may still be using this host.
+      if (busy && wait && now + 1000 <= deadline) {
+        await wait(1000)
+        continue
+      }
+      break
+    }
+    const jobs = [...byHost.values()].sort((a, b) => a.ready - b.ready)
+    // Keep simultaneous hosts in one round even when their clocks differ by a few ms.
+    const near = jobs.filter((j) => j.ready <= jobs[0].ready + 80)
+    const delay = near.at(-1).ready - Date.now()
+    if (delay > 0 && !wait) break
+    if (delay > 0) await wait(delay)
+    const start = Date.now(),
+      lock = start + reservation
+    if (start > deadline) break
+    const width = Math.min(5, limit - count, Math.floor((remaining - 2) / 3))
+    const ready = jobs.filter((j) => j.ready <= start).slice(0, width)
+    if (!ready.length) continue
+    const claims = await db.batch(ready.flatMap((job) => claim(db, job, start, lock)))
+    remaining--
+    const active = ready.filter((_, i) => claims[i * 2].meta.changes)
+    if (!active.length) continue
+    const fetchCounted = (...args) => {
+      remaining--
+      return request(...args)
+    }
+    const writes = await Promise.all(
+      active.map(async (job) => {
+        const started = Date.now()
+        const plan = agentPlan(job.c, job.kind, cfg, job)
+        const result = await pull(job.url, job.kind, plan.ua, fetchCounted, job.c.mode)
+        return resultStatements(db, job, cfg, plan, result, started, lock)
+      }),
+    )
+    await db.batch([
+      ...writes.flat(),
+      sql(db, 'DELETE FROM events WHERE id <= (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET 500)'),
+    ])
+    remaining--
+    count += active.length
+  }
+  return count
+}
+
+function resultStatements(db, row, cfg, plan, result, now, lock) {
+  const { feed, kind, host, ticket, c } = row
+
+  const matching = result.mismatch && plan.next
+  const at = Date.now(),
+    error = matching ? '格式不符，等待尝试其他 UA' : result.error || null,
+    failures = matching ? row.failures : error ? row.failures + 1 : 0
+  const retryIndex = failures > 0 ? (failures - 1) % (cfg.retries + 1) : 0
+  const retry = failures > 0 && retryIndex < cfg.retries
+  const delay = matching
+    ? Math.max(1, now + spacing - at)
+    : retry
+      ? Math.max(result.cooldown || 0, 300000 * 2 ** retryIndex)
+      : c.interval * 60000
+  const due = delay ? at + Math.max(delay, result.cooldown || 0) : null
+  const params = error ? [] : [result.body, result.size, result.count, result.format, result.traffic, at]
+  const ops = [
+    sql(
+      db,
+      `INSERT INTO events(feed,kind,time,elapsed,error,bytes,count)
+      SELECT feed,kind,?,?,?,?,? FROM variants WHERE feed=? AND kind=? AND ticket=?`,
+      at,
+      at - now,
+      error,
+      result.size ?? null,
+      result.count ?? null,
+      feed,
+      kind,
+      ticket,
+    ),
+    sql(
+      db,
+      'UPDATE variants SET ' +
+        (error ? '' : 'body=?,bytes=?,count=?,format=?,traffic=?,ok=?,') +
+        'attempt=?,error=?,failures=?,due=?,lease=0,ticket=NULL WHERE feed=? AND kind=? AND ticket=?',
+      ...params,
+      at,
+      error,
+      failures,
+      due,
+      feed,
+      kind,
+      ticket,
+    ),
+  ]
+  if (!plan.manual)
+    ops.unshift(
+      sql(
+        db,
+        'INSERT OR REPLACE INTO ua_match(feed,kind,base,winner,cursor) SELECT feed,kind,?,?,? FROM variants WHERE feed=? AND kind=? AND ticket=?',
+        plan.base,
+        error ? plan.winner : plan.ua,
+        matching ? plan.index + 1 : 0,
+        feed,
+        kind,
+        ticket,
+      ),
+    )
+  ops.push(releaseHost(db, host, lock, now, result.cooldown))
+  if (result.cooldown) {
+    ops.push(
+      sql(
+        db,
+        'UPDATE variants SET due=? WHERE feed=? AND due<? AND lease=0',
+        at + result.cooldown,
+        feed,
+        at + result.cooldown,
+      ),
+    )
+  }
+  return ops
 }
 export async function backup(db) {
   const rows = await sql(

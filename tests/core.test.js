@@ -3,8 +3,9 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import worker from '../src/worker.js'
 import { pull, inspect, client, normalize, target, agents } from '../src/feed.js'
-import { init, sql, state, getFeed, saveFeed, enqueue, runOne, restore, backup } from '../src/store.js'
+import { init, sql, state, getFeed, saveFeed, enqueue, runBatch, restore, backup } from '../src/store.js'
 
+const runOne = (db, request) => runBatch(db, { request, limit: 1, wait: null })
 // Run production queries against SQLite with the same batch atomicity as D1.
 const raw = new DatabaseSync(':memory:')
 const db = {
@@ -377,4 +378,101 @@ test('conversion of upstream links keeps traffic and the last good cache after i
   await runOne(db, async () => new Response('unknown://example.org'))
   assert.equal(row().body, body)
   assert.match(row().error, /不支持/)
+})
+
+function mockClock(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  return async (ms) => t.mock.timers.tick(ms)
+}
+
+test('five domains drain twenty versions in parallel rounds with 3.5 s between starts', async (t) => {
+  const wait = mockClock(t)
+  const ua = { clash: '', shadowrocket: '', v2rayn: '', singbox: '' }
+  for (let i = 0; i < 5; i++)
+    await saveFeed(db, { ...feed, source: 'https://feed' + i + '.example.org/list', ua })
+  const times = new Map()
+  let pending = 0,
+    peak = 0
+  const request = async (url, opts) => {
+    const host = new URL(url).hostname
+    times.set(host, [...(times.get(host) || []), Date.now()])
+    peak = Math.max(peak, ++pending)
+    await Promise.resolve()
+    pending--
+    const k = client(opts.headers['User-Agent'])
+    return k === 'clash'
+      ? serve()
+      : new Response(
+          k === 'singbox'
+            ? JSON.stringify({ outbounds: [{ type: 'trojan', server: 'example.org', server_port: 443 }] })
+            : list,
+        )
+  }
+  const start = Date.now()
+  assert.equal(await runBatch(db, { wait, request }), 20)
+  assert.equal(peak, 5)
+  assert.equal(times.size, 5)
+  for (const starts of times.values())
+    assert.deepEqual(
+      starts.map((t) => t - start),
+      [0, 3500, 7000, 10500],
+    )
+  assert.equal(raw.prepare('SELECT count(*) n FROM variants WHERE ok IS NOT NULL').get().n, 20)
+})
+test('a single manual refresh targets only the selected kind and tries another UA in the same run', async (t) => {
+  const wait = mockClock(t)
+  const id = await saveFeed(db, { ...feed, ua: { clash: '', shadowrocket: '' } })
+  const seen = []
+  const request = async (_, opts) => {
+    seen.push([opts.headers['User-Agent'], Date.now()])
+    return seen.length === 1 ? new Response(list) : serve()
+  }
+  await enqueue(db, id, 'clash')
+  assert.equal(await runBatch(db, { id, kind: 'clash', request, wait }), 2)
+  assert.deepEqual(
+    seen.map(([ua]) => ua),
+    [agents.clash, 'clash-verge/v2.4.7'],
+  )
+  assert.equal(seen[1][1] - seen[0][1], 3500)
+  assert.equal(raw.prepare("SELECT attempt FROM variants WHERE kind='shadowrocket'").get().attempt, null)
+  assert.equal(row().body, yaml)
+})
+test('concurrent triggers cannot double-fetch, and a shared host is throttled across feeds', async (t) => {
+  const wait = mockClock(t)
+  const first = await saveFeed(db, feed)
+  const second = await saveFeed(db, { ...feed, source: feed.source + '2' })
+  const calls = []
+  const request = async (url) => {
+    calls.push([url, Date.now()])
+    return serve()
+  }
+  await Promise.all([runBatch(db, { request, wait: null }), runBatch(db, { request, wait: null })])
+  assert.equal(calls.length, 1)
+  await runBatch(db, { wait, request })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1][1] - calls[0][1], 3500)
+  await enqueue(db, first)
+  await enqueue(db, second)
+  const limited = async () => new Response('', { status: 429, headers: { 'Retry-After': '1800' } })
+  assert.equal(await runBatch(db, { wait, request: limited }), 1)
+  const items = (await state(db)).items
+  assert.ok(items.every((f) => f.limitedUntil === Date.now() + 1800000))
+  await enqueue(db, second)
+  assert.equal(await runBatch(db, { id: second, wait, request }), 0)
+  assert.equal(calls.length, 2)
+  assert.equal(await (await sub(items[0].token)).text(), yaml)
+})
+test('old pending work, expired leases and previous cooldowns recover on cron without rotating links', async (t) => {
+  const wait = mockClock(t)
+  const id = await saveFeed(db, { ...feed, ua: { clash: '', v2rayn: '' } })
+  const { token } = await getFeed(db, id)
+  raw.prepare("UPDATE variants SET lease=?,ticket='old' WHERE kind='clash'").run(Date.now() + 60000)
+  raw.prepare('INSERT INTO cooldowns VALUES(?,?)').run('feed.example.com', Date.now() + 45000)
+  const request = async (_, opts) =>
+    client(opts.headers['User-Agent']) === 'clash' ? serve() : new Response(list)
+  assert.equal(await runBatch(db, { wait, request, scheduled: true }), 0)
+  await wait(60001)
+  assert.equal(await runBatch(db, { wait, request, scheduled: true }), 2)
+  assert.equal(await (await sub(token)).text(), yaml)
+  assert.equal(await (await sub(token + '/v2rayn')).text(), list)
 })
