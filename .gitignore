@@ -1,0 +1,11 @@
+node_modules/
+.wrangler/
+.dev.vars*
+.env*
+*.log
+*.sqlite*
+*.pem
+*.key
+*.backup.json
+coverage/
+.DS_Store
