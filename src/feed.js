@@ -94,7 +94,11 @@ function links(s) {
 }
 export function inspect(body, key) {
   const s = body.trim()
-  check(s && !/^</.test(s), '空内容或网页响应')
+  check(s, '上游返回了空内容')
+  check(
+    !s.startsWith('<') && !/<(?:!doctype\s+html|html|head|body|script)\b/i.test(s.slice(0, 2048)),
+    '上游返回了网页，未更新缓存',
+  )
   if (key === 'clash') {
     let doc
     try {
@@ -183,7 +187,8 @@ export async function pull(address, key, ua, request = fetch) {
           r.status +
           ({ 403: ' · 上游拒绝访问', 401: ' · 认证失败', 404: ' · 地址不存在' }[r.status] || ''),
       )
-      check(!/text\/html/i.test(r.headers.get('Content-Type') || ''), '上游返回了网页')
+      // Some providers label valid YAML and Base64 subscriptions as text/html.
+      // Inspect the bounded body and only accept the requested client's format.
       const { body, size } = await readText(r)
       return { body, size, ...inspect(body, key), traffic: traffic(r.headers.get('Subscription-Userinfo')) }
     }

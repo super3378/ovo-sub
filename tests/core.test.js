@@ -192,3 +192,40 @@ test('backup restoration is additive and keeps public links', async () => {
   assert.equal(await restore(db, snapshot), 1)
   assert.equal((await state(db)).items[0].token, snapshot.items[0].token)
 })
+
+test('checks subscription bodies regardless of MIME, including real HTML and empty 200 responses', async () => {
+  const response =
+    (body, type = 'text/html; charset=utf-8') =>
+    async () =>
+      new Response(body, { headers: { 'Content-Type': type } })
+  for (const [kind, body] of [
+    ['clash', yaml],
+    ['shadowrocket', list],
+    ['v2rayn', 'ss://example'],
+  ]) {
+    const r = await pull(feed.source, kind, agents[kind], response(body))
+    assert.equal(r.count, 1)
+    assert.equal(r.body, body)
+    for (const bad of [
+      '',
+      '  <!DOCTYPE html><html>login</html>',
+      '<html>\nss://example\n</html>',
+      'not a subscription',
+    ]) {
+      const result = await pull(feed.source, kind, agents[kind], response(bad, 'text/plain'))
+      assert.ok(result.error)
+      assert.equal(result.body, undefined)
+    }
+  }
+})
+test('a real HTML page cannot replace a mislabeled but valid YAML cache', async () => {
+  const id = await saveFeed(db, feed)
+  const asHtml = (body) => async () => new Response(body, { headers: { 'Content-Type': 'text/html' } })
+  await runOne(db, asHtml(yaml))
+  assert.equal(row().body, yaml)
+  raw.exec('DELETE FROM cooldowns')
+  await enqueue(db, id)
+  await runOne(db, asHtml('<html><body>Access denied</body></html>'))
+  assert.match(row().error, /网页/)
+  assert.equal(row().body, yaml)
+})

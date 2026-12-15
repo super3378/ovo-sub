@@ -28,8 +28,9 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
           d1Databases: ['DB'],
           outboundService(request) {
             calls.push([request.url, request.headers.get('user-agent')])
-            if (calls.length === 1) return new Response(yaml)
-            if (calls.length === 2) return new Response(btoa('ss://sample'))
+            const htmlLabel = { headers: { 'Content-Type': 'text/html; charset=UTF-8' } }
+            if (calls.length === 1) return new Response(yaml, htmlLabel)
+            if (calls.length === 2) return new Response(btoa('ss://sample'), htmlLabel)
             return new Response('', { status: 429 })
           },
         },

@@ -171,20 +171,22 @@ function layout() {
  <div class="actions"><small id="sync">${icon('cloud')} 已同步</small>${themeButton()}<span class="compact">${tool('logout', '退出登录')}</span></div></header><main></main></div></div>`
   render()
 }
+const detailId = () => modal.open && modal.querySelector('[data-detail]')?.dataset.id
+const canPoll = () => !document.hidden && page !== 'settings' && (!modal.open || detailId())
 function schedule() {
   clearTimeout(timer)
   if (data)
     timer = setTimeout(
       () => {
-        if (document.hidden || modal.open || page === 'settings') schedule()
+        if (!canPoll()) schedule()
         else
           sync().catch(() => {
             if ($('#sync')) $('#sync').textContent = '同步失败'
             schedule()
           })
       },
-      data.items.some((f) => f.enabled && f.versions.some((v) => v.due && v.due <= Date.now()))
-        ? 8000
+      data.items.some((f) => f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() + 45000))
+        ? 5000
         : 45000,
     )
 }
@@ -192,12 +194,20 @@ async function sync(full = false) {
   const v = ++version
   const [next, events] = await Promise.all([api('state'), page === 'clock' ? api('logs') : null])
   if (v !== version) return
+  // A request started in the list may finish after an editor or confirmation opens.
+  if (!full && modal.open && !detailId()) return schedule()
   data = next
   if (events) logs = events
   if (full || !$('main')) layout()
-  else if (page !== 'settings' && !modal.open) {
+  else if (page !== 'settings') {
     updateList()
     $('#sync').innerHTML = icon('cloud') + ' 已同步'
+    const id = detailId()
+    if (id) {
+      const feed = get(id)
+      if (feed) updateDetail(feed)
+      else modal.close()
+    }
   }
   schedule()
 }
@@ -214,7 +224,8 @@ function status(f) {
   const a = f.versions
   if (!f.enabled) return ['off', '已停用']
   if (a.some((v) => v.lease > Date.now())) return ['wait', '刷新中']
-  if (a.some((v) => v.error)) return ['bad', a.every((v) => v.error) ? '刷新失败' : '部分失败']
+  if (a.some((v) => v.error && v.failures))
+    return ['bad', a.every((v) => v.error && v.failures) ? '刷新失败' : '部分失败']
   if (a.some((v) => v.due && v.due <= Date.now())) return ['wait', '排队中']
   if (a.every((v) => v.ok)) return ['good', '正常']
   return ['wait', '待刷新']
@@ -407,11 +418,10 @@ function formData() {
     ua,
   }
 }
-function detail(f) {
-  const attr = `data-id="${f.id}"`
-  dialog(
-    f.name,
-    `<div ${attr}><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示二维码')}${button('copy', '复制链接', 'copy', 'primary')}</div>
+function detailBody(f) {
+  const queued = f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() && v.lease <= Date.now())
+  return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示二维码')}${button('copy', '复制链接', 'copy', 'primary')}</div>
+ ${queued ? '<small style="margin-top:12px">定时任务每分钟处理一个版本，同一来源至少间隔 45 秒。状态会自动更新，无需重复刷新。</small>' : ''}
  <div class="versions">${f.versions
    .map(
      (
@@ -420,18 +430,53 @@ function detail(f) {
  <div class="kv">${[
    ['上次尝试', date(v.attempt)],
    ['上次成功', date(v.ok)],
-   ['下次刷新', f.enabled ? (v.due && v.due <= Date.now() ? '已排队' : date(v.due)) : '已暂停'],
+   [
+     '下次刷新',
+     f.enabled
+       ? v.lease > Date.now()
+         ? '刷新中'
+         : v.due && v.due <= Date.now()
+           ? '已排队'
+           : date(v.due)
+       : '已暂停',
+   ],
    ['当前缓存', v.ok ? v.format + ' · ' + size(v.bytes) + ' · ' + v.count + ' 节点' : '暂无'],
  ]
    .map(([a, b]) => `<div><small>${a}</small>${b}</div>`)
    .join('')}</div>
- ${v.error ? `<div class="note">${esc(v.error)} · 连续失败 ${v.failures} 次${v.ok ? '，已保留上次缓存' : ''}</div>` : ''}</section>`,
+ ${v.error ? `<div class="note">${esc(v.error)}${v.failures ? ' · 连续失败 ' + v.failures + ' 次' : ' · 上次失败'}${v.ok ? '，已保留上次缓存' : ''}</div>` : ''}</section>`,
    )
-   .join('')}</div></div>`,
+   .join('')}</div></div>`
+}
+function updateDetail(f) {
+  const inside = modal.querySelector('.inside')
+  const html = detailBody(f)
+  if (inside.rendered === html && $('#modal-title').textContent === f.name) return
+  const top = modal.scrollTop
+  const focus = document.activeElement
+  const action = inside.contains(focus) && focus.dataset.act
+  const kind = focus.closest('[data-kind]')?.dataset.kind
+  $('#modal-title').textContent = f.name
+  inside.innerHTML = html
+  inside.rendered = html
+  if (action) {
+    const scope = kind ? inside.querySelector('[data-kind="' + kind + '"]') : inside
+    scope?.querySelector('[data-act="' + action + '"]')?.focus({ preventScroll: true })
+  }
+  modal.scrollTop = top
+}
+function detail(f) {
+  const attr = `data-id="${f.id}"`
+  const html = detailBody(f)
+  dialog(
+    f.name,
+    html,
     button('delete', '删除', 'trash', 'danger', attr) +
       button('rotate', '重置链接', 'refresh', '', attr) +
       button('edit', '编辑', 'edit', 'primary', attr),
   )
+  modal.querySelector('.inside').rendered = html
+  schedule()
 }
 function confirmAction(title, msg, act, extra = '', label = '确定') {
   dialog(
@@ -668,8 +713,7 @@ document.addEventListener('click', async (e) => {
   }
 })
 document.addEventListener('visibilitychange', () => {
-  if (data && !document.hidden && !modal.open && page !== 'settings')
-    sync().catch(() => toast('同步失败，请检查网络'))
+  if (data && canPoll()) sync().catch(() => toast('同步失败，请检查网络'))
 })
 sync(true).catch((e) => {
   if (!$('#login')) login(e.message)
