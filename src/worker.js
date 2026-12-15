@@ -66,20 +66,22 @@ async function quota(db, id, limit, period) {
   ).first()
   check(row.n <= limit, '操作过于频繁，请稍后再试', 429)
 }
-async function deliver(req, db, token) {
-  const kind = client(req.headers.get('User-Agent') || '')
+async function deliver(req, db, token, fixedKind) {
+  // Only the universal URL can fall back to a different enabled profile.
+  const selector = fixedKind
+    ? 'AND v.kind=?'
+    : "ORDER BY (v.kind=?) DESC,(v.kind='clash') DESC,v.kind"
   const row = await sql(
     db,
     `SELECT v.kind,v.body,v.traffic FROM feeds f JOIN variants v ON v.feed=f.id
- WHERE f.token=? AND f.enabled=1
- ORDER BY (v.kind=?) DESC,(v.kind='clash') DESC,v.kind LIMIT 1`,
+ WHERE f.token=? AND f.enabled=1 ${selector} LIMIT 1`,
     token,
-    kind,
+    fixedKind || client(req.headers.get('User-Agent') || ''),
   ).first()
   if (!row) return text('Not found', 404)
   if (!row.body) return text('Subscription not ready', 503, { 'Retry-After': '120' })
   const headers = {
-    Vary: 'User-Agent',
+    ...(!fixedKind && { Vary: 'User-Agent' }),
     'Content-Disposition':
       'attachment; filename="subscription.' + (row.kind === 'clash' ? 'yaml' : 'txt') + '"',
   }
@@ -264,9 +266,10 @@ export default {
       )
       await init(env.DB)
       if (path.startsWith('/api/')) return await admin(req, url, env, ctx)
-      const match = path.match(/^\/sub\/([a-f0-9]{32})$/)
-      if (!match || !['GET', 'HEAD'].includes(req.method)) return text('Not found', 404)
-      return await deliver(req, env.DB, match[1])
+      const match = path.match(/^\/sub\/([a-f0-9]{32})(?:\/([a-z0-9]+))?$/)
+      if (!match || (match[2] && !profiles.includes(match[2])) || !['GET', 'HEAD'].includes(req.method))
+        return text('Not found', 404)
+      return await deliver(req, env.DB, match[1], match[2])
     } catch (e) {
       if (e instanceof Problem) return json({ error: e.message }, e.status)
       return json({ error: '服务暂时不可用，请检查数据库绑定或稍后重试' }, 500)

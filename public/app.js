@@ -75,7 +75,7 @@ const size = (b) => {
   const u = Math.min(4, Math.max(0, Math.floor(Math.log2(b) / 10)))
   return +(+b / 1024 ** u).toFixed(2) + ' ' + ['B', 'KB', 'MB', 'GB', 'TB'][u]
 }
-const link = (f) => location.origin + '/sub/' + f.token
+const link = (f, kind) => location.origin + '/sub/' + f.token + (kind ? '/' + kind : '')
 const get = (id) => data.items.find((f) => f.id === id)
 const host = (f) => esc(f.host)
 function toast(msg) {
@@ -420,13 +420,15 @@ function formData() {
 }
 function detailBody(f) {
   const queued = f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() && v.lease <= Date.now())
-  return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示二维码')}${button('copy', '复制链接', 'copy', 'primary')}</div>
+  return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示统一链接二维码')}${button('copy', '复制统一链接', 'copy', 'primary')}</div>
  ${queued ? '<small style="margin-top:12px">定时任务每分钟处理一个版本，同一来源至少间隔 45 秒。状态会自动更新，无需重复刷新。</small>' : ''}
  <div class="versions">${f.versions
    .map(
      (
        v,
-     ) => `<section data-kind="${v.kind}"><header><b>${kinds[v.kind]}</b>${badge(status({ ...f, versions: [v] }))}<div class="actions">${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
+     ) => `<section data-kind="${v.kind}"><header><b>${kinds[v.kind]}</b>${badge(status({ ...f, versions: [v] }))}<div class="actions">
+ ${button('copy', '复制链接', 'copy', 'copybtn', `aria-label="复制 ${kinds[v.kind]} 专用链接" title="复制 ${kinds[v.kind]} 专用链接"`)}
+ ${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
  <div class="kv">${[
    ['上次尝试', date(v.attempt)],
    ['上次成功', date(v.ok)],
@@ -603,15 +605,18 @@ async function handle(b) {
       await sync()
       toast('已加入刷新队列，将按来源依次更新')
       break
-    case 'copy':
+    case 'copy': {
+      const url = link(f, kind)
+      const label = kind ? kinds[kind] + ' 专用链接' : '统一订阅链接'
       try {
-        await navigator.clipboard.writeText(link(f))
-        toast('订阅链接已复制')
+        await navigator.clipboard.writeText(url)
+        toast(label + '已复制')
       } catch {
-        dialog('手动复制订阅链接', '<textarea rows="4" readonly>' + esc(link(f)) + '</textarea>')
+        dialog('手动复制' + label, '<textarea rows="4" readonly>' + esc(url) + '</textarea>')
         $('dialog textarea').select()
       }
       break
+    }
     case 'preview':
       dialog(
         kinds[kind] + ' · 缓存内容',
