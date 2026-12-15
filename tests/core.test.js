@@ -247,3 +247,134 @@ test('a real HTML page cannot replace a mislabeled but valid YAML cache', async 
   assert.match(row().error, /网页/)
   assert.equal(row().body, yaml)
 })
+
+test('automatic UA discovery respects the cooldown, learns per version and honors a manual override', async () => {
+  const id = await saveFeed(db, feed)
+  const seen = []
+  const request = async (_, opts) => {
+    seen.push(opts.headers['User-Agent'])
+    return seen.length === 1 ? new Response(list) : serve()
+  }
+  await runOne(db, request)
+  assert.equal(row().failures, 0)
+  assert.match((await state(db)).items[0].versions[0].pendingUa, /clash-verge/)
+  await enqueue(db, id)
+  await runOne(db, request)
+  assert.equal(seen.length, 1)
+  const next = async () => {
+    raw.exec('DELETE FROM cooldowns')
+    await enqueue(db, id)
+    await runOne(db, request)
+  }
+  await next()
+  assert.equal(row().body, yaml)
+  assert.equal((await state(db)).items[0].versions[0].matchedUa, seen[1])
+  await next()
+  assert.deepEqual(seen, [agents.clash, 'clash-verge/v2.4.7', 'clash-verge/v2.4.7'])
+  const { rev } = await getFeed(db, id)
+  await saveFeed(db, { ...feed, id, rev, ua: { clash: 'manual/1' } })
+  await next()
+  assert.equal(seen.at(-1), 'manual/1')
+  assert.equal((await state(db)).items[0].versions[0].manual, true)
+})
+test('HTTP and HTML failures never probe alternate agents, and bad formats stop after one pass', async () => {
+  const id = await saveFeed(db, feed)
+  const attempt = async (r) => {
+    raw.exec('DELETE FROM cooldowns')
+    await enqueue(db, id)
+    await runOne(db, async () => r)
+    return (await state(db)).items[0].versions[0]
+  }
+  for (const r of [
+    new Response('<html>'),
+    ...[401, 403, 429].map((status) => new Response('', { status })),
+  ]) {
+    const v = await attempt(r)
+    assert.equal(v.pendingUa, null)
+    assert.equal(v.failures, 1)
+  }
+  for (let i = 0; i < 3; i++) {
+    const v = await attempt(new Response(list))
+    assert.equal(!!v.pendingUa, i < 2)
+    assert.equal(v.failures, i === 2 ? 1 : 0)
+  }
+})
+test('local sources preserve original files, replace in place, skip network jobs and survive backup', async () => {
+  const content = '\uFEFF# test\r\nvalue = 1\r\n'
+  const c = {
+    name: 'Example',
+    origin: 'file',
+    mode: 'raw',
+    fileName: 'test.conf',
+    content,
+    overrides: { v2rayn: list },
+    ua: { clash: '', v2rayn: '' },
+  }
+  const id = await saveFeed(db, c)
+  const { token, rev } = await getFeed(db, id)
+  assert.equal((await getFeed(db, id)).config.content, content)
+  assert.equal(
+    new TextDecoder('utf-8', { ignoreBOM: true }).decode(await (await sub(token)).arrayBuffer()),
+    content,
+  )
+  assert.equal(await (await sub(token + '/v2rayn')).text(), list)
+  assert.equal(JSON.stringify(await state(db)).includes('value = 1'), false)
+  await enqueue(db)
+  assert.equal(row().due, null)
+  let n = 0
+  await runOne(db, async () => {
+    n++
+    return serve()
+  })
+  assert.equal(n, 0)
+  await assert.rejects(saveFeed(db, { ...c, id, rev, mode: 'convert' }))
+  assert.equal((await getFeed(db, id)).rev, rev)
+  const replacement = {
+    ...c,
+    origin: 'paste',
+    mode: 'convert',
+    content: 'trojan://example@192.0.2.1:443#abc',
+    ua: { clash: '', singbox: '', v2rayn: '' },
+  }
+  await saveFeed(db, { ...replacement, id, rev })
+  assert.match(await (await sub(token)).text(), /手动选择/)
+  assert.equal((await (await sub(token, 'sing-box')).json()).outbounds[1].tag, 'abc')
+  await assert.rejects(saveFeed(db, { ...c, id, rev }), /其他设备/)
+  await saveFeed(db, c)
+  const copy = await backup(db)
+  raw.exec('DELETE FROM feeds')
+  assert.equal(await restore(db, copy), 2)
+  assert.equal(await restore(db, copy), 0)
+  assert.match(await (await sub(token + '/clash')).text(), /手动选择/)
+})
+test('changing between remote and local drops queued jobs and stale bodies, never rotates the link', async () => {
+  const id = await saveFeed(db, feed)
+  const { rev, token } = await getFeed(db, id)
+  await runOne(db, async () => {
+    await saveFeed(db, { id, rev, name: 'local', origin: 'paste', content: 'new', ua: { clash: '' } })
+    return serve()
+  })
+  assert.equal(await (await sub(token)).text(), 'new')
+  assert.equal(raw.prepare('SELECT count(*) n FROM ua_match').get().n, 0)
+  await saveFeed(db, { ...feed, id, rev: (await getFeed(db, id)).rev })
+  assert.equal((await sub(token)).status, 503)
+  assert.equal(raw.prepare('SELECT count(*) n FROM local_inputs').get().n, 0)
+})
+test('conversion of upstream links keeps traffic and the last good cache after invalid updates', async () => {
+  const id = await saveFeed(db, { ...feed, mode: 'convert' })
+  await runOne(
+    db,
+    async () =>
+      new Response('anytls://pass@192.0.2.1:443#demo', {
+        headers: { 'Subscription-Userinfo': 'total=500' },
+      }),
+  )
+  const body = row().body
+  assert.match(body, /anytls/)
+  assert.equal(row().traffic, 'total=500')
+  raw.exec('DELETE FROM cooldowns')
+  await enqueue(db, id)
+  await runOne(db, async () => new Response('unknown://example.org'))
+  assert.equal(row().body, body)
+  assert.match(row().error, /不支持/)
+})

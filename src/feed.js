@@ -1,23 +1,24 @@
 import { load, FAILSAFE_SCHEMA } from 'js-yaml'
 
-export class Problem extends Error {
-  constructor(message, status = 400) {
-    super(message)
-    this.status = status
-  }
-}
-export function check(condition, message, status) {
-  if (!condition) throw new Problem(message, status)
-}
+import { Problem, check } from './problem.js'
+import { convert } from './convert.js'
+export { Problem, check }
 export const agents = {
   clash: 'mihomo/1.19.31',
   shadowrocket: 'Shadowrocket/3131 CFNetwork/3860.500.112 Darwin/25.4.0',
   v2rayn: 'v2rayN/7.12.0',
+  singbox: 'sing-box/1.14.9',
 }
 export const profiles = Object.keys(agents)
 export const defaults = { interval: 360, retries: 2, hours: 168, agents }
 export const client = (ua) =>
-  /shadowrocket/i.test(ua) ? 'shadowrocket' : /v2rayn|v2rayng/i.test(ua) ? 'v2rayn' : 'clash'
+  /sing[- ]?box/i.test(ua)
+    ? 'singbox'
+    : /shadowrocket/i.test(ua)
+      ? 'shadowrocket'
+      : /v2rayn|v2rayng/i.test(ua)
+        ? 'v2rayn'
+        : 'clash'
 export function interval(n) {
   check(
     Number.isInteger(n) && (n === 0 || (n >= 15 && n <= 43200)),
@@ -67,24 +68,92 @@ export function normalize(raw, own) {
       !/[\x00-\x1f]/.test(raw.name),
     '名称应为 1–50 个字符',
   )
+  const origin = raw.origin ?? 'remote',
+    mode = raw.mode ?? 'raw'
+  check(['remote', 'file', 'paste'].includes(origin) && ['raw', 'convert'].includes(mode), '无效的订阅类型')
+  const ua = {}
+  for (const k of profiles)
+    if (raw.ua && Object.hasOwn(raw.ua, k)) {
+      ua[k] = origin !== 'remote' || raw.ua[k] === '' ? '' : userAgent(raw.ua[k])
+    }
+  check(Object.keys(ua).length, '至少启用一个客户端版本')
+  const common = { name: raw.name.trim(), origin, mode, ua, enabled: raw.enabled !== false }
+  if (origin !== 'remote') {
+    const content = raw.content
+    check(
+      typeof content === 'string' && content.trim() && !content.includes('\0'),
+      '请上传或粘贴非空 UTF-8 文本',
+    )
+    const overrides = {}
+    if (mode === 'raw')
+      for (const k of Object.keys(ua)) {
+        const t = raw.overrides?.[k]
+        if (t) {
+          check(typeof t === 'string' && t.trim() && !t.includes('\0'), '专用内容无效')
+          overrides[k] = t
+        }
+      }
+    const fileName = typeof raw.fileName === 'string' ? raw.fileName.slice(0, 180) : ''
+    check(
+      new TextEncoder().encode(JSON.stringify({ content, overrides })).length <= 1500000,
+      '原始内容及各版本文件合计过大',
+    )
+    check(new TextEncoder().encode(content).length <= 1048576, '单个文件最多 1 MiB')
+    return { ...common, content, overrides, fileName, interval: 0 }
+  }
   const source = parseURL(raw.source)
   check(source.protocol === 'https:' && !source.username && !source.password, '请使用 HTTPS 订阅链接')
   const override = raw.override || ''
   target(override || raw.source, own)
-  const ua = {}
-  for (const k of profiles)
-    if (raw.ua && Object.hasOwn(raw.ua, k)) {
-      ua[k] = raw.ua[k] === '' ? '' : userAgent(raw.ua[k])
+  return { ...common, source: raw.source, override, interval: interval(raw.interval) }
+}
+
+export function isLocal(c) {
+  return c.origin === 'file' || c.origin === 'paste'
+}
+export function localOutputs(c) {
+  const targets = Object.keys(c.ua)
+  if (c.mode === 'convert') return convert(c.content, targets)
+  const output = {}
+  for (const k of targets) {
+    const body = c.overrides[k] || c.content
+    const size = new TextEncoder().encode(body).length
+    check(size <= 1048576, '单个文件最多 1 MiB')
+    let format = 'TXT',
+      count = null
+    try {
+      const meta = inspect(body, k)
+      format = meta.format
+      count = meta.count
+    } catch {
+      if (/^\s*[[{]/.test(body)) {
+        try {
+          JSON.parse(body)
+          format = 'JSON'
+        } catch {}
+      } else if (/^proxies\s*:/m.test(body)) format = 'YAML'
+      else if (/\.conf$/i.test(c.fileName)) format = 'CONF'
     }
-  check(Object.keys(ua).length, '至少启用一个客户端版本')
-  return {
-    name: raw.name.trim(),
-    source: raw.source,
-    override,
-    ua,
-    interval: interval(raw.interval),
-    enabled: raw.enabled !== false,
+    output[k] = { body, size, format, count }
   }
+  return output
+}
+
+// Persist only a winning UA and a bounded cursor, never the subscription URL.
+const fallback = {
+  clash: ['clash-verge/v2.4.7', 'Clash.Meta/1.19.0'],
+  shadowrocket: ['Shadowrocket'],
+  v2rayn: ['v2rayN'],
+  singbox: ['sing-box', 'singbox'],
+}
+export function agentPlan(c, k, cfg, match = {}) {
+  const base = cfg.agents[k] || agents[k]
+  if (c.ua[k]) return { base, ua: c.ua[k], manual: true }
+  const pool = [...new Set([base, agents[k], ...fallback[k]])]
+  const winner = match.base === base && pool.includes(match.winner) ? match.winner : null
+  const order = winner ? [winner, ...pool.filter((x) => x !== winner)] : pool
+  const index = match.base === base && order[match.cursor] ? match.cursor : 0
+  return { base, ua: order[index], winner, index, next: order[index + 1] }
 }
 
 const uri =
@@ -99,6 +168,19 @@ export function inspect(body, key) {
     !s.startsWith('<') && !/<(?:!doctype\s+html|html|head|body|script)\b/i.test(s.slice(0, 2048)),
     '上游返回了网页，未更新缓存',
   )
+  if (key === 'singbox') {
+    let doc
+    try {
+      doc = JSON.parse(s)
+    } catch {
+      throw new Problem('需要 sing-box JSON')
+    }
+    const count = Array.isArray(doc?.outbounds)
+      ? doc.outbounds.filter((o) => o?.type && o.server && o.server_port).length
+      : 0
+    check(count, '没有识别到 sing-box 出站节点')
+    return { format: 'JSON', count }
+  }
   if (key === 'clash') {
     let doc
     try {
@@ -134,7 +216,7 @@ const limit = 1024 * 1024
 export async function readText(req, cap = limit) {
   check(Number(req.headers.get('Content-Length') || 0) <= cap, '内容超过大小限制', 413)
   const reader = req.body?.getReader(),
-    decoder = new TextDecoder()
+    decoder = new TextDecoder('utf-8', { ignoreBOM: true })
   let body = '',
     size = 0
   while (reader) {
@@ -159,7 +241,7 @@ function traffic(s) {
     .map(([k, v]) => k + '=' + v)
     .join('; ')
 }
-export async function pull(address, key, ua, request = fetch) {
+export async function pull(address, key, ua, request = fetch, mode = 'raw') {
   const signal = AbortSignal.timeout(12000)
   try {
     let url = target(address)
@@ -190,7 +272,31 @@ export async function pull(address, key, ua, request = fetch) {
       // Some providers label valid YAML and Base64 subscriptions as text/html.
       // Inspect the bounded body and only accept the requested client's format.
       const { body, size } = await readText(r)
-      return { body, size, ...inspect(body, key), traffic: traffic(r.headers.get('Subscription-Userinfo')) }
+      const info = traffic(r.headers.get('Subscription-Userinfo'))
+      if (
+        !body.trim() ||
+        body.trimStart().startsWith('<') ||
+        /<(?:!doctype\s+html|html|head|body|script)\b/i.test(body.slice(0, 2048))
+      )
+        return { error: body.trim() ? '上游返回了网页，未更新缓存' : '上游返回了空内容' }
+      try {
+        if (mode === 'convert') return { ...convert(body, [key])[key], traffic: info }
+        return { body, size, ...inspect(body, key), traffic: info }
+      } catch (e) {
+        // Only change UA for format problems. An empty list, HTTP error or rate limit is not a match signal.
+        let mismatch = false
+        try {
+          if (key === 'clash' || key === 'singbox') inspect(body, 'v2rayn')
+          else inspect(body, 'clash')
+          mismatch = true
+        } catch {
+          try {
+            inspect(body, key === 'singbox' ? 'clash' : 'singbox')
+            mismatch = true
+          } catch {}
+        }
+        return { error: e instanceof Problem ? e.message : '无法解析订阅', mismatch }
+      }
     }
     return { error: '重定向次数过多' }
   } catch (e) {

@@ -8,6 +8,10 @@ import {
   userAgent,
   readText,
   normalize,
+  agents,
+  agentPlan,
+  isLocal,
+  localOutputs,
   pull,
   target,
 } from './feed.js'
@@ -68,12 +72,10 @@ async function quota(db, id, limit, period) {
 }
 async function deliver(req, db, token, fixedKind) {
   // Only the universal URL can fall back to a different enabled profile.
-  const selector = fixedKind
-    ? 'AND v.kind=?'
-    : "ORDER BY (v.kind=?) DESC,(v.kind='clash') DESC,v.kind"
+  const selector = fixedKind ? 'AND v.kind=?' : "ORDER BY (v.kind=?) DESC,(v.kind='clash') DESC,v.kind"
   const row = await sql(
     db,
-    `SELECT v.kind,v.body,v.traffic FROM feeds f JOIN variants v ON v.feed=f.id
+    `SELECT v.kind,v.body,v.traffic,v.format FROM feeds f JOIN variants v ON v.feed=f.id
  WHERE f.token=? AND f.enabled=1 ${selector} LIMIT 1`,
     token,
     fixedKind || client(req.headers.get('User-Agent') || ''),
@@ -83,7 +85,9 @@ async function deliver(req, db, token, fixedKind) {
   const headers = {
     ...(!fixedKind && { Vary: 'User-Agent' }),
     'Content-Disposition':
-      'attachment; filename="subscription.' + (row.kind === 'clash' ? 'yaml' : 'txt') + '"',
+      'attachment; filename="subscription.' +
+      ({ YAML: 'yaml', JSON: 'json', CONF: 'conf' }[row.format] || 'txt') +
+      '"',
   }
   if (row.traffic) headers['Subscription-Userinfo'] = row.traffic
   return text(req.method === 'HEAD' ? null : row.body, 200, headers)
@@ -91,7 +95,8 @@ async function deliver(req, db, token, fixedKind) {
 function config(data) {
   const cfg = { interval: interval(data.interval), hours: data.hours, retries: data.retries, agents: {} }
   check([1, 12, 24, 168, 720].includes(cfg.hours) && [0, 1, 2, 3].includes(cfg.retries), '设置无效')
-  for (const k of profiles) cfg.agents[k] = userAgent(data.agents?.[k])
+  for (const k of profiles)
+    cfg.agents[k] = userAgent(data.agents?.[k] ?? (k === 'singbox' ? agents[k] : undefined))
   return cfg
 }
 async function admin(req, url, env, ctx) {
@@ -105,13 +110,16 @@ async function admin(req, url, env, ctx) {
     '不允许的请求',
     403,
   )
-  let data
-  try {
-    data = JSON.parse((await readText(req, 512 * 1024)).body)
-  } catch {
-    throw new Problem('请求内容无效或过大')
+  async function payload(cap) {
+    let data
+    try {
+      data = JSON.parse((await readText(req, cap)).body)
+    } catch {
+      throw new Problem('请求内容无效或过大')
+    }
+    check(data && typeof data === 'object', '请求格式无效')
+    return data
   }
-  check(data && typeof data === 'object', '请求格式无效')
   const now = Date.now(),
     sid = req.headers.get('Cookie')?.match(/(?:^|;\s*)__Host-ovo=([a-f0-9]{64})(?:;|$)/)?.[1]
   const session = async (id) => digest('ovo/v1/' + id + '/' + secret)
@@ -119,6 +127,7 @@ async function admin(req, url, env, ctx) {
     'Set-Cookie': '__Host-ovo=' + v + '; HttpOnly; Secure; Path=/; SameSite=Strict; Max-Age=' + ttl,
   })
   if (action === 'login') {
+    const data = await payload(16384)
     const ip = req.headers.get('CF-Connecting-IP') || 'local'
     const limitId = await digest('login' + ip)
     await quota(db, limitId, 8, 600000)
@@ -145,6 +154,7 @@ async function admin(req, url, env, ctx) {
     '请先登录',
     401,
   )
+  const data = await payload(['test', 'save', 'restore'].includes(action) ? 2097152 : 524288)
   const kick = (id = '') =>
     ctx.waitUntil(runOne(db, fetch, id).catch(() => console.warn('Refresh postponed until next tick')))
   const id = data.id
@@ -176,6 +186,10 @@ async function admin(req, url, env, ctx) {
       const c = normalize(data, url.hostname),
         kind = data.kind
       check(Object.hasOwn(c.ua, kind), '版本未启用')
+      if (isLocal(c)) {
+        const { body, ...report } = localOutputs(c)[kind]
+        return json(report)
+      }
       const address = target(c.override || c.source, url.hostname),
         host = new URL(address).hostname
       await quota(db, 'probe:' + host, 1, 45000)
@@ -187,7 +201,19 @@ async function admin(req, url, env, ctx) {
         now,
       ).run()
       check(result.meta.changes, '此来源仍在冷却，请稍后再试', 429)
-      const { body, ...report } = await pull(address, kind, c.ua[kind] || (await settings(db)).agents[kind])
+      const match = id
+        ? await sql(
+            db,
+            `SELECT m.* FROM ua_match m JOIN feeds f ON f.id=m.feed WHERE m.feed=? AND m.kind=? AND coalesce(nullif(json_extract(f.config,'$.override'),''),json_extract(f.config,'$.source'))=?`,
+            id,
+            kind,
+            c.override || c.source,
+          ).first()
+        : null
+      const plan = agentPlan(c, kind, await settings(db), match || {})
+      const { body, ...report } = await pull(address, kind, plan.ua, fetch, c.mode)
+      report.ua = plan.ua
+      if (report.mismatch && plan.next) report.error += '。保存后将自动尝试其他 UA'
       if (report.cooldown)
         await sql(
           db,
@@ -201,12 +227,16 @@ async function admin(req, url, env, ctx) {
       if (!id) check((await sql(db, 'SELECT COUNT(*) n FROM feeds').first()).n < 30, '最多可添加 30 条订阅')
       else check(typeof data.rev === 'string', '需要版本号')
       const saved = await saveFeed(db, data, url.hostname)
-      if (data.enabled !== false) kick(saved)
+      if (data.enabled !== false && !isLocal(data)) kick(saved)
       return json({ id: saved })
     }
     case 'refresh': {
       check(!data.kind || profiles.includes(data.kind), '版本无效')
-      if (id) check((await getFeed(db, id)).enabled, '订阅已停用')
+      if (id) {
+        const row = await getFeed(db, id)
+        check(row.enabled, '订阅已停用')
+        check(!isLocal(row.config), '本地内容请在编辑中替换')
+      }
       await enqueue(db, id, data.kind)
       kick(id)
       break

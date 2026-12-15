@@ -560,10 +560,9 @@ textarea {
   font-size: 13px;
 }
 .record {
-  grid-template-columns: minmax(130px, 1.45fr) minmax(74px, 0.61fr) minmax(105px, 1fr) minmax(
-      105px,
-      0.95fr
-    ) 208px;
+  grid-template-columns:
+    minmax(130px, 1.45fr) minmax(74px, 0.61fr) minmax(105px, 1fr) minmax(105px, 0.95fr)
+    208px;
 }
 .labels {
   background: color-mix(in srgb, var(--bg) 70%, var(--paper));
@@ -1342,5 +1341,103 @@ dialog #toast {
   }
   .versions .copybtn {
     margin-right: auto;
+  }
+}
+
+.source-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-radius: 12px;
+  padding: 4px;
+  background: var(--bg);
+  gap: 3px;
+}
+.source-tabs button {
+  padding: 0 3px;
+  border: none;
+  color: var(--muted);
+  background: transparent;
+  font-size: 13px;
+  min-height: 38px;
+}
+.source-tabs button[aria-pressed='true'] {
+  background: var(--paper);
+  color: var(--accent);
+  box-shadow: 0 1px 4px #10212b17;
+  font-weight: 600;
+}
+.picker {
+  display: flex;
+  position: relative;
+  color: var(--accent);
+  background: var(--mint);
+  border-radius: 10px;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px;
+  overflow-wrap: anywhere;
+}
+.picker svg {
+  vertical-align: middle;
+}
+.picker input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.picker:focus-within {
+  outline: 2px solid var(--accent);
+}
+#content {
+  font-family: ui-monospace, monospace;
+  resize: vertical;
+  line-height: 1.55;
+}
+.meta,
+#editor small {
+  display: block;
+  margin-top: 8px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+#report {
+  overflow-wrap: anywhere;
+}
+.special {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 13px;
+  flex-wrap: wrap;
+}
+.special > span {
+  margin-right: auto;
+}
+.special .picker {
+  margin: 0;
+}
+#editor fieldset {
+  min-width: 0;
+  margin-bottom: 12px;
+}
+#editor .test select {
+  min-width: 0;
+}
+#editor .test button {
+  flex-shrink: 0;
+}
+@media (max-width: 500px) {
+  #editor .checks {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  .source-tabs button {
+    font-size: 12px;
   }
 }

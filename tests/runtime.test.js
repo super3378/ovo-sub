@@ -94,4 +94,26 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
   await post('refresh', { id: feed.id, kind: 'clash' })
   assert.match((await waitForLog(3)).error, /429/)
   assert.equal(await (await mf.dispatchFetch(url)).text(), yaml)
+
+  const local = {
+    origin: 'paste',
+    mode: 'convert',
+    name: 'local',
+    content: 'trojan://example@192.0.2.1:443?sni=example.org#demo',
+    ua: { clash: '', shadowrocket: '', v2rayn: '', singbox: '' },
+  }
+  const report = await post('test', { ...local, kind: 'clash' })
+  assert.equal(report.count, 1)
+  assert.equal(report.body, undefined)
+  const saved = await post('save', local)
+  const item = (await post('state')).items.find((f) => f.id === saved.id)
+  assert.equal(item.versions.length, 4)
+  const base = origin + '/sub/' + item.token
+  assert.match(await (await mf.dispatchFetch(base)).text(), /手动选择/)
+  const json = await (await mf.dispatchFetch(base + '/singbox')).json()
+  assert.equal(json.outbounds[1].tls.server_name, 'example.org')
+  assert.match(atob(await (await mf.dispatchFetch(base + '/v2rayn')).text()), /sni=example.org/)
+  await post('save', { ...local, mode: 'raw', id: item.id, rev: item.rev, content: 'new content' })
+  assert.equal(await (await mf.dispatchFetch(base)).text(), 'new content')
+  assert.equal(calls.length, 3)
 })

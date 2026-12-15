@@ -1,4 +1,14 @@
-import { defaults, check, normalize, target, pull, profiles } from './feed.js'
+import {
+  defaults,
+  check,
+  normalize,
+  target,
+  pull,
+  profiles,
+  isLocal,
+  localOutputs,
+  agentPlan,
+} from './feed.js'
 
 export const random = () => crypto.randomUUID().replaceAll('-', '')
 export const sql = (db, query, ...args) =>
@@ -12,6 +22,8 @@ const schema = [
  feed TEXT NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,kind TEXT NOT NULL,
  body TEXT,bytes INTEGER,count INTEGER,format TEXT,traffic TEXT,ok INTEGER,attempt INTEGER,error TEXT,
  failures INTEGER DEFAULT 0,due INTEGER,ticket TEXT,lease INTEGER DEFAULT 0,PRIMARY KEY(feed,kind))`,
+  'CREATE TABLE IF NOT EXISTS local_inputs(feed TEXT PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,data TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS ua_match(feed TEXT,kind TEXT,base TEXT,winner TEXT,cursor INTEGER DEFAULT 0,PRIMARY KEY(feed,kind),FOREIGN KEY(feed,kind) REFERENCES variants(feed,kind) ON DELETE CASCADE)',
   'CREATE INDEX IF NOT EXISTS schedule ON variants(due)',
   'CREATE TABLE IF NOT EXISTS cooldowns(host TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,feed TEXT REFERENCES feeds(id) ON DELETE CASCADE,kind TEXT,time INTEGER,elapsed INTEGER,error TEXT,bytes INTEGER,count INTEGER)',
@@ -28,24 +40,30 @@ export async function init(db) {
 }
 export async function settings(db) {
   const row = await sql(db, 'SELECT * FROM settings WHERE id=1').first()
-  return row ? { ...JSON.parse(row.data), rev: row.rev } : { ...defaults, rev: '' }
+  const cfg = row ? JSON.parse(row.data) : defaults
+  return { ...cfg, agents: { ...defaults.agents, ...cfg.agents }, rev: row?.rev || '' }
 }
 export async function getFeed(db, id, rev) {
-  const row = await sql(db, 'SELECT * FROM feeds WHERE id=?', id).first()
+  const row = await sql(
+    db,
+    'SELECT f.*,i.data AS input FROM feeds f LEFT JOIN local_inputs i ON i.feed=f.id WHERE f.id=?',
+    id,
+  ).first()
   check(row, '订阅已删除', 404)
   if (rev != null) check(rev === row.rev, '其他设备已修改此订阅，请关闭窗口后刷新', 409)
-  return { ...row, config: JSON.parse(row.config) }
+  return { ...row, config: { ...JSON.parse(row.config), ...JSON.parse(row.input || '{}') } }
 }
 export async function state(db) {
   const [feeds, variants] = await db.batch([
     sql(db, 'SELECT id,token,config,rev FROM feeds ORDER BY created DESC'),
     sql(
       db,
-      'SELECT feed,kind,bytes,count,format,traffic,ok,attempt,error,failures,due,lease FROM variants',
+      'SELECT feed,kind,bytes,count,format,traffic,ok,attempt,error,failures,due,lease,m.base,m.winner,m.cursor FROM variants LEFT JOIN ua_match m USING(feed,kind)',
     ),
   ])
+  const cfg = await settings(db)
   return {
-    settings: await settings(db),
+    settings: cfg,
     agents: defaults.agents,
     items: feeds.results.map((f) => {
       const c = JSON.parse(f.config)
@@ -56,25 +74,42 @@ export async function state(db) {
         name: c.name,
         enabled: c.enabled,
         interval: c.interval,
-        host: new URL(c.override || c.source).hostname,
-        versions: variants.results.filter((v) => v.feed === f.id),
+        origin: c.origin || 'remote',
+        mode: c.mode || 'raw',
+        host: isLocal(c)
+          ? c.fileName || (c.origin === 'file' ? '上传文件' : '粘贴内容')
+          : new URL(c.override || c.source).hostname,
+        versions: variants.results
+          .filter((v) => v.feed === f.id)
+          .map(({ base, winner, cursor, ...v }) => {
+            if (isLocal(c)) return v
+            const plan = agentPlan(c, v.kind, cfg, { base, winner, cursor })
+            return {
+              ...v,
+              manual: !!plan.manual,
+              matchedUa: plan.manual ? plan.ua : plan.winner,
+              pendingUa: plan.index ? plan.ua : null,
+            }
+          }),
       }
     }),
   }
 }
-export async function saveFeed(db, data, own) {
+export async function saveFeed(db, data, own, restoreToken) {
   const c = normalize(data, own),
     rev = random(),
     t = Date.now(),
     id = data.id || random()
   const old = data.id ? await getFeed(db, id, data.rev) : null
+  const { content, overrides, ...meta } = c
+  const outputs = isLocal(c) ? localOutputs(c) : null
   let ops = []
   if (old) {
     ops.push(
       sql(
         db,
         'UPDATE feeds SET config=?,rev=?,enabled=? WHERE id=? AND rev=?',
-        JSON.stringify(c),
+        JSON.stringify(meta),
         rev,
         +c.enabled,
         id,
@@ -87,8 +122,8 @@ export async function saveFeed(db, data, own) {
         db,
         'INSERT INTO feeds VALUES (?,?,?,?,?,?)',
         id,
-        random(),
-        JSON.stringify(c),
+        restoreToken || random(),
+        JSON.stringify(meta),
         rev,
         +c.enabled,
         t,
@@ -97,12 +132,52 @@ export async function saveFeed(db, data, own) {
   }
   // Every follow-up statement is conditional on winning the same revision.
   const guard = 'EXISTS(SELECT 1 FROM feeds WHERE id=? AND rev=?)'
-  const changed = old && (old.config.override || old.config.source) !== (c.override || c.source)
+  if (outputs)
+    ops.push(
+      sql(
+        db,
+        'INSERT OR REPLACE INTO local_inputs(feed,data) SELECT ?,? WHERE ' + guard,
+        id,
+        JSON.stringify({ content, overrides }),
+        id,
+        rev,
+      ),
+    )
+  const wasLocal = old && isLocal(old.config)
+  if (wasLocal && !outputs) {
+    ops.push(sql(db, 'DELETE FROM local_inputs WHERE feed=? AND ' + guard, id, id, rev))
+    ops.push(sql(db, 'DELETE FROM variants WHERE feed=? AND ' + guard, id, id, rev))
+  }
+  const changed =
+    old &&
+    ((old.config.override || old.config.source) !== (c.override || c.source) ||
+      (old.config.mode || 'raw') !== c.mode)
   for (const k of profiles) {
-    const exists = old && Object.hasOwn(old.config.ua, k)
+    const exists = old && (!wasLocal || isLocal(c)) && Object.hasOwn(old.config.ua, k)
     if (!Object.hasOwn(c.ua, k)) {
       if (exists)
         ops.push(sql(db, 'DELETE FROM variants WHERE feed=? AND kind=? AND ' + guard, id, k, id, rev))
+      continue
+    }
+    if (outputs) {
+      const v = outputs[k]
+      ops.push(
+        sql(
+          db,
+          'INSERT OR REPLACE INTO variants(feed,kind,body,bytes,count,format,ok,attempt) SELECT ?,?,?,?,?,?,?,? WHERE ' +
+            guard,
+          id,
+          k,
+          v.body,
+          v.size,
+          v.count,
+          v.format,
+          t,
+          t,
+          id,
+          rev,
+        ),
+      )
       continue
     }
     if (!exists)
@@ -111,6 +186,8 @@ export async function saveFeed(db, data, own) {
       )
     else {
       const refresh = changed || old.config.ua[k] !== c.ua[k] || (!old.config.enabled && c.enabled)
+      if (changed || old.config.ua[k] !== c.ua[k])
+        ops.push(sql(db, 'DELETE FROM ua_match WHERE feed=? AND kind=? AND ' + guard, id, k, id, rev))
       const due = refresh
         ? '?'
         : old.config.interval !== c.interval
@@ -143,7 +220,10 @@ export async function saveFeed(db, data, own) {
   return id
 }
 export async function enqueue(db, id, kind) {
-  const filters = ['feed IN (SELECT id FROM feeds WHERE enabled=1)', 'lease<=?'],
+  const filters = [
+      "feed IN (SELECT id FROM feeds WHERE enabled=1 AND coalesce(json_extract(config,'$.origin'),'remote')='remote')",
+      'lease<=?',
+    ],
     args = [Date.now()]
   if (id) {
     filters.push('feed=?')
@@ -166,8 +246,9 @@ export async function runOne(db, request = fetch, preferred = '') {
   const now = Date.now()
   const rows = await sql(
     db,
-    `SELECT v.feed,v.kind,v.failures,f.config,f.rev
- FROM variants v JOIN feeds f ON f.id=v.feed WHERE f.enabled=1 AND v.due<=? AND v.lease<=?
+    `SELECT v.feed,v.kind,v.failures,f.config,f.rev,m.base,m.winner,m.cursor
+ FROM variants v JOIN feeds f ON f.id=v.feed LEFT JOIN ua_match m ON m.feed=v.feed AND m.kind=v.kind
+ WHERE f.enabled=1 AND coalesce(json_extract(f.config,'$.origin'),'remote')='remote' AND v.due<=? AND v.lease<=?
  ORDER BY (v.feed=?) DESC,v.due,v.rowid LIMIT 90`,
     now,
     now,
@@ -213,13 +294,19 @@ export async function runOne(db, request = fetch, preferred = '') {
       ),
     ])
     if (!claim.meta.changes) continue
-    const result = await pull(url, kind, c.ua[kind] || cfg.agents[kind], request)
+    const plan = agentPlan(c, kind, cfg, row)
+    const result = await pull(url, kind, plan.ua, request, c.mode)
+    const matching = result.mismatch && plan.next
     const at = Date.now(),
-      error = result.error || null,
-      failures = error ? row.failures + 1 : 0
+      error = matching ? '格式不符，等待尝试其他 UA' : result.error || null,
+      failures = matching ? row.failures : error ? row.failures + 1 : 0
     const retryIndex = failures > 0 ? (failures - 1) % (cfg.retries + 1) : 0
     const retry = failures > 0 && retryIndex < cfg.retries
-    const delay = retry ? Math.max(result.cooldown || 0, 300000 * 2 ** retryIndex) : c.interval * 60000
+    const delay = matching
+      ? 45000
+      : retry
+        ? Math.max(result.cooldown || 0, 300000 * 2 ** retryIndex)
+        : c.interval * 60000
     const due = delay ? at + delay : null
     const params = error ? [] : [result.body, result.size, result.count, result.format, result.traffic, at]
     const ops = [
@@ -252,6 +339,19 @@ export async function runOne(db, request = fetch, preferred = '') {
       ),
       sql(db, 'DELETE FROM events WHERE id <= (SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET 500)'),
     ]
+    if (!plan.manual)
+      ops.unshift(
+        sql(
+          db,
+          'INSERT OR REPLACE INTO ua_match(feed,kind,base,winner,cursor) SELECT feed,kind,?,?,? FROM variants WHERE feed=? AND kind=? AND ticket=?',
+          plan.base,
+          error ? plan.winner : plan.ua,
+          matching ? plan.index + 1 : 0,
+          feed,
+          kind,
+          ticket,
+        ),
+      )
     if (result.cooldown) {
       ops.push(sql(db, 'UPDATE cooldowns SET until_ms=? WHERE host=?', at + result.cooldown, host))
       ops.push(
@@ -269,8 +369,18 @@ export async function runOne(db, request = fetch, preferred = '') {
   }
 }
 export async function backup(db) {
-  const rows = await sql(db, 'SELECT config,token FROM feeds ORDER BY created').all()
-  return { version: 1, items: rows.results.map((r) => ({ ...JSON.parse(r.config), token: r.token })) }
+  const rows = await sql(
+    db,
+    'SELECT config,token,i.data AS input FROM feeds f LEFT JOIN local_inputs i ON i.feed=f.id ORDER BY created',
+  ).all()
+  return {
+    version: 1,
+    items: rows.results.map((r) => ({
+      ...JSON.parse(r.config),
+      ...JSON.parse(r.input || '{}'),
+      token: r.token,
+    })),
+  }
 }
 export async function restore(db, data, own) {
   check(
@@ -281,30 +391,16 @@ export async function restore(db, data, own) {
     check(/^[0-9a-f]{32}$/.test(row?.token), '备份中有无效令牌')
     return { ...normalize(row, own), token: row.token }
   })
-  const existing = (await backup(db)).items,
+  const existing = (await sql(db, "SELECT token,json_extract(config,'$.source') source FROM feeds").all())
+      .results,
     seen = new Set(existing.map((r) => r.token)),
     sources = new Set(existing.map((r) => r.source))
   let added = 0
   for (const c of entries) {
-    if (seen.has(c.token) || sources.has(c.source)) continue
+    if (seen.has(c.token) || (c.source && sources.has(c.source))) continue
     check(existing.length + added < 30, '订阅条数上限为 30')
-    const id = random(),
-      { token, ...config } = c
-    await db.batch([
-      sql(
-        db,
-        'INSERT INTO feeds VALUES(?,?,?,?,?,?)',
-        id,
-        token,
-        JSON.stringify(config),
-        random(),
-        +config.enabled,
-        Date.now(),
-      ),
-      ...Object.keys(c.ua).map((k) =>
-        sql(db, 'INSERT INTO variants(feed,kind,due) VALUES(?,?,?)', id, k, Date.now()),
-      ),
-    ])
+    const { token, ...config } = c
+    await saveFeed(db, config, own, token)
     seen.add(token)
     sources.add(c.source)
     added++

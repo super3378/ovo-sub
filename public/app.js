@@ -44,7 +44,8 @@ const button = (act, label, ico = '', cls = '', extra = '') =>
 const tool = (act, label, ico = act, extra = '') =>
   button(act, '', ico, 'tool', `title="${label}" aria-label="${label}" ${extra}`)
 const logo = `<div class="logo"><img width="37" height="37" src="/icon.svg" alt="">OvO <span>Sub</span></div>`
-const kinds = { clash: 'Clash', shadowrocket: 'Shadowrocket', v2rayn: 'v2rayN' }
+const kinds = { clash: 'Clash', shadowrocket: 'Shadowrocket', v2rayn: 'v2rayN', singbox: 'sing-box' }
+const localFeed = (f) => ['file', 'paste'].includes(f.origin)
 const pages = { home: '订阅管理', clock: '更新日志', settings: '系统设置' }
 const mode = () => document.documentElement.dataset.theme
 const themeButton = () => tool('theme', '切换明暗模式', mode() === 'dark' ? 'sun' : 'moon')
@@ -224,6 +225,7 @@ function status(f) {
   const a = f.versions
   if (!f.enabled) return ['off', '已停用']
   if (a.some((v) => v.lease > Date.now())) return ['wait', '刷新中']
+  if (a.some((v) => v.pendingUa)) return ['wait', '匹配 UA 中']
   if (a.some((v) => v.error && v.failures))
     return ['bad', a.every((v) => v.error && v.failures) ? '刷新失败' : '部分失败']
   if (a.some((v) => v.due && v.due <= Date.now())) return ['wait', '排队中']
@@ -249,11 +251,11 @@ function cards() {
 function row(f) {
   const info = status(f),
     ok = maxTime(f, 'ok')
-  return `<article class="record" data-id="${f.id}"><button class="identity" data-act="detail"><i class="c${parseInt(f.id[0], 16) % 4}">${icon('link', 20)}</i><span><b>${esc(f.name)}</b><small>${host(f)}</small></span></button>
+  return `<article class="record" data-id="${f.id}"><button class="identity" data-act="detail"><i class="c${parseInt(f.id[0], 16) % 4}">${icon(localFeed(f) ? 'upload' : 'link', 20)}</i><span><b>${esc(f.name)}</b><small>${host(f)}</small></span></button>
  <div class="status">${badge(info)}</div>
  <div class="cell"><span class="hint">流量与到期</span>${traffic(f)}</div>
- <div class="cell"><span class="hint">上次成功</span><span>${date(ok)}<small>${f.interval ? '每 ' + freq(f.interval) : '仅手动'}</small></span></div>
- <div class="ops">${button('copy', '复制链接', 'copy', 'copybtn')}${tool('refresh', '刷新订阅', 'refresh', f.enabled ? '' : 'disabled')}${tool('edit', '编辑订阅')}${tool('detail', '详情与更多', 'more')}</div></article>`
+ <div class="cell"><span class="hint">上次成功</span><span>${date(ok)}<small>${localFeed(f) ? '手动替换' : f.interval ? '每 ' + freq(f.interval) : '仅手动'}</small></span></div>
+ <div class="ops">${button('copy', '复制链接', 'copy', 'copybtn')}${localFeed(f) ? '' : tool('refresh', '刷新订阅', 'refresh', f.enabled ? '' : 'disabled')}${tool('edit', '编辑订阅')}${tool('detail', '详情与更多', 'more')}</div></article>`
 }
 function render() {
   if (page === 'settings') return settingsPage()
@@ -288,7 +290,7 @@ function updateList() {
   const home = page === 'home'
   if (home) {
     $('.stats').innerHTML = cards()
-    $('[data-act=refreshAll]').disabled = !data.items.some((f) => f.enabled)
+    $('[data-act=refreshAll]').disabled = !data.items.some((f) => f.enabled && !localFeed(f))
   }
   const arr = (home ? data.items : logs).filter(
     (f) =>
@@ -298,7 +300,7 @@ function updateList() {
   const empty = home && !data.items.length
   if (!arr.length) {
     $('#rows').innerHTML =
-      `<div class="empty"><i>${icon(home ? 'layers' : 'clock', 28)}</i><h2>${empty ? '添加你的第一条订阅' : query || filter !== 'all' ? '没有匹配的记录' : '暂无刷新记录'}</h2><p>${empty ? '粘贴服务商链接，生成可在多台设备使用的订阅地址。' : query || filter !== 'all' ? '换一个关键词或筛选条件试试。' : '订阅刷新后，这里会显示每个客户端的结果。'}</p>${empty ? button('add', '添加订阅', 'add', 'primary') : ''}</div>`
+      `<div class="empty"><i>${icon(home ? 'layers' : 'clock', 28)}</i><h2>${empty ? '添加你的第一条订阅' : query || filter !== 'all' ? '没有匹配的记录' : '暂无刷新记录'}</h2><p>${empty ? '添加链接、上传文件或粘贴内容，生成可在多台设备使用的订阅地址。' : query || filter !== 'all' ? '换一个关键词或筛选条件试试。' : '订阅刷新后，这里会显示每个客户端的结果。'}</p>${empty ? button('add', '添加订阅', 'add', 'primary') : ''}</div>`
     return
   }
   if (home)
@@ -337,31 +339,173 @@ function editor(
     source: '',
     interval: data.settings.interval,
     enabled: true,
-    ua: Object.fromEntries(keys.map((k) => [k, ''])),
+    ua: { clash: '', shadowrocket: '', v2rayn: '' },
   },
 ) {
   editing = f ? { id: f.id, rev: f.rev } : {}
+  let origin = c.origin || 'remote',
+    content = c.content || '',
+    fileName = c.fileName || '',
+    reading = 0
+  const overrides = { ...c.overrides }
+  const accept = '.txt,.yaml,.yml,.json,.conf'
   dialog(
     f ? '编辑订阅' : '添加订阅',
-    `<form id="editor">
- <label>订阅名称<input id="name" autocomplete="off" required maxlength="50" placeholder="例如，日常订阅" value="${esc(c.name)}"></label>
- <label>原始订阅链接<textarea id="source" rows="2" required maxlength="4096" spellcheck="false" placeholder="https://">${esc(c.source)}</textarea></label>
- <div id="suggest"></div>
- <div class="pair"><div><label for="interval">自动刷新</label>${frequency(c.interval)}</div>${toggle('enabled', c.enabled, '启用订阅')}</div>
- <fieldset><legend>客户端版本</legend><div class="checks">${keys.map((k) => toggle('on' + k, Object.hasOwn(c.ua, k), kinds[k])).join('')}</div></fieldset>
- <details id="advanced" ${c.override ? 'open' : ''}><summary>高级设置</summary>
- <label>指定获取地址（选填）<input id="override" type="url" value="${esc(c.override)}" maxlength="4096" placeholder="留空则使用原始地址"></label>
- ${keys.map((k) => `<label>${kinds[k]} User-Agent<input id="ua${k}" maxlength="240" value="${esc(c.ua[k])}" placeholder="${esc(data.settings.agents[k])}"></label>`).join('')}
- </details>
- <div class="test"><select aria-label="测试客户端" id="testKind">${options(
-   keys,
-   keys.find((k) => Object.hasOwn(c.ua, k)),
-   (k) => kinds[k],
- )}</select>${button('test', '测试获取', 'cloud')}</div><small>测试仅请求所选版本。同一来源至少间隔 45 秒，其他版本将按顺序刷新。</small>
- <div id="report" aria-live="polite"></div>
- </form>`,
+    `<form id="editor" autocomplete="off">
+  <div class="source-tabs" role="group" aria-label="订阅来源">
+    <button type="button" data-origin="remote">订阅链接</button>
+    <button type="button" data-origin="file">上传文件</button>
+    <button type="button" data-origin="paste">粘贴内容</button>
+  </div>
+  <label>订阅名称<input id="name" required maxlength="50" placeholder="例如，日常订阅" value="${esc(c.name)}"></label>
+  <div id="remote"><label>原始订阅链接<textarea id="source" rows="2" maxlength="4096" spellcheck="false" placeholder="https://">${esc(c.source)}</textarea></label><div id="suggest"></div></div>
+  <div id="local" hidden>
+   <label class="picker" id="picker"><span>${icon('upload')} <span id="filename"></span></span>
+   <input aria-label="上传订阅文件" id="upload" type="file" accept="${accept}"></label>
+   <label>订阅内容<textarea id="content" rows="5" spellcheck="false" autocapitalize="off" placeholder="粘贴节点链接、Base64、YAML 或 JSON"></textarea></label>
+   <small>支持 UTF-8 文本，单个文件最多 1 MiB。编辑或替换内容后，订阅链接保持不变。</small>
+  </div>
+  <label>处理方式<select id="delivery">${options(['raw', 'convert'], c.mode || 'raw', (m) => (m === 'raw' ? '原样托管' : '自动转换'))}</select></label>
+  <small id="deliveryHint"></small>
+  <div class="pair"><div id="schedule"><label for="interval">自动刷新</label>${frequency(localFeed(c) ? data.settings.interval : c.interval)}</div>${toggle('enabled', c.enabled, '启用订阅')}</div>
+  <fieldset><legend>客户端版本</legend><div class="checks">${keys.map((k) => toggle('on' + k, Object.hasOwn(c.ua, k), kinds[k])).join('')}</div></fieldset>
+  <details id="advanced" ${c.override ? 'open' : ''}><summary>UA 自动匹配与获取地址</summary>
+  <small>留空时优先使用已匹配的 UA。返回其他订阅格式时，会依次尝试备用 UA。手动指定后只使用该值。</small>
+  <label>指定获取地址（选填）<input id="override" type="url" value="${esc(c.override)}" maxlength="4096" placeholder="留空则使用原始地址"></label>
+  ${keys.map((k) => `<label>${kinds[k]} User-Agent<input id="ua${k}" maxlength="240" value="${esc(c.ua[k])}" placeholder="${esc(data.settings.agents[k])}"></label>`).join('')}
+  </details>
+  <details id="separate"><summary>为不同客户端指定文件（可选）</summary><small>未指定的客户端共用上方内容。原文与专用文件合计限约 1.5 MB（含转义）。切换为自动转换并保存会移除专用文件。</small>
+  ${keys.map((k) => `<div class="special" id="special-${k}"><span>${kinds[k]}</span><label class="picker"><span id="label-${k}"></span><input id="file-${k}" aria-label="${kinds[k]} 专用文件" type="file" accept="${accept}"></label><button type="button" id="clear-${k}">移除</button></div>`).join('')}</details>
+  <div class="test"><select aria-label="测试客户端" id="testKind">${options(
+    keys,
+    keys.find((k) => Object.hasOwn(c.ua, k)),
+    (k) => kinds[k],
+  )}</select>${button('test', '测试获取', 'cloud')}</div>
+  <small id="testNote"></small><div id="report" aria-live="polite"></div>
+  </form>`,
     button('close', '取消') + '<button class="primary" form="editor">保存订阅</button>',
   )
+  const form = $('#editor')
+  const input = $('#content')
+  input.value = content
+  input.oninput = () => {
+    content = input.value
+  }
+  const converting = () => $('#delivery').value === 'convert'
+  function update() {
+    const remote = origin === 'remote'
+    for (const btn of form.querySelectorAll('[data-origin]'))
+      btn.setAttribute('aria-pressed', String(btn.dataset.origin === origin))
+    $('#local').hidden = remote
+    $('#picker').hidden = origin !== 'file'
+    $('#filename').textContent = fileName ? '替换文件 · ' + fileName : '选择 TXT、YAML、JSON 或 CONF 文件'
+    $('#remote').hidden = $('#schedule').hidden = $('#advanced').hidden = !remote
+    $('#minutes').disabled = $('#override').disabled = $('#source').disabled = !remote
+    $('#source').required = remote
+    $('#separate').hidden = remote || converting()
+    $('#deliveryHint').textContent = converting()
+      ? '提取节点，生成 Clash 基础分组、Base64 订阅或 sing-box 配置。原有规则和分组不会保留。'
+      : remote
+        ? '分别获取并保留服务商提供的各客户端版本。'
+        : '保留完整文本和规则。请勾选能读取此文件的客户端。'
+    if ((converting() || remote) && Object.keys(overrides).length)
+      $('#deliveryHint').textContent += ' 保存后将移除专用文件。'
+    for (const k of keys) {
+      const active = $('#on' + k).checked
+      $('#special-' + k).hidden = !active
+      $('#label-' + k).textContent = overrides[k] ? '已指定 · 替换' : '选择文件'
+      $('#clear-' + k).hidden = !overrides[k]
+      $('#testKind').querySelector('[value="' + k + '"]').disabled = !active
+    }
+    if (!$('#on' + $('#testKind').value)?.checked)
+      $('#testKind').value = keys.find((k) => $('#on' + k).checked) || ''
+    $('[data-act=test]').textContent = remote ? '测试获取' : '检查内容'
+    $('#testNote').textContent = remote
+      ? '仅测试所选版本。保存后自动匹配 UA，同一来源至少间隔 45 秒。'
+      : '仅检查内容，不保存。原样托管不保证客户端兼容。'
+    $('#report').textContent = ''
+  }
+  for (const btn of form.querySelectorAll('[data-origin]'))
+    btn.onclick = () => {
+      origin = btn.dataset.origin
+      update()
+    }
+  $('#delivery').onchange = () => {
+    if (!f && converting()) $('#onsingbox').checked = true
+    update()
+  }
+  async function loadFile(el, k) {
+    const file = el.files[0]
+    if (!file) return
+    reading++
+    el.disabled = true
+    try {
+      if (file.size > 1048576) throw Error('单个文件最多 1 MiB')
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
+        await file.arrayBuffer(),
+      )
+      if (!form.isConnected) return
+      if (!text.trim() || text.includes('\0')) throw Error('请选择非空 UTF-8 文本')
+      if (k) overrides[k] = text
+      else {
+        input.value = content = text
+        fileName = file.name
+        if (!$('#name').value.trim()) $('#name').value = fileName.replace(/\.[^.]+$/, '').slice(0, 50)
+      }
+      update()
+    } catch (e) {
+      toast(e instanceof TypeError ? '请使用 UTF-8 编码的文本文件' : e.message)
+    } finally {
+      reading--
+      el.value = ''
+      el.disabled = false
+    }
+  }
+  $('#upload').onchange = (e) => loadFile(e.target)
+  for (const k of keys) {
+    $('#on' + k).onchange = update
+    $('#file-' + k).onchange = (e) => loadFile(e.target, k)
+    $('#clear-' + k).onclick = () => {
+      delete overrides[k]
+      update()
+    }
+  }
+  form.readSource = () => {
+    if (reading) throw Error('正在读取文件，请稍候')
+    const local = origin !== 'remote'
+    const ua = Object.fromEntries(
+      keys.filter((k) => $('#on' + k).checked).map((k) => [k, local ? '' : $('#ua' + k).value.trim()]),
+    )
+    if (!Object.keys(ua).length) throw Error('至少启用一个客户端版本')
+    const common = {
+      ...editing,
+      origin,
+      mode: $('#delivery').value,
+      name: $('#name').value.trim() || '预览',
+      enabled: $('#enabled').checked,
+      ua,
+    }
+    if (!local)
+      return {
+        ...common,
+        source: $('#source').value.trim(),
+        override: $('#override').value.trim(),
+        interval: interval(),
+      }
+    return {
+      ...common,
+      content,
+      overrides: converting()
+        ? {}
+        : Object.fromEntries(
+            Object.keys(ua)
+              .filter((k) => overrides[k])
+              .map((k) => [k, overrides[k]]),
+          ),
+      fileName: origin === 'file' ? fileName : '',
+    }
+  }
+  update()
   function suggest() {
     $('#suggest').innerHTML = ''
     try {
@@ -369,7 +513,8 @@ function editor(
       const inner = u.searchParams.get('url')
       const ip = /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname) || u.hostname.startsWith('[')
       if (ip) $('#advanced').open = true
-      let content = ip ? 'Workers 无法直接访问 IP 地址，请指定域名形式的获取地址。' : ''
+      let content =
+        ip || u.protocol !== 'https:' ? '远程获取需要 HTTPS 域名。也可以先下载文件，选择上传文件。' : ''
       if (inner?.startsWith('https://')) {
         content +=
           ' 检测到内层地址 ' +
@@ -390,6 +535,7 @@ function editor(
     const btn = $('button[form=editor]')
     btn.disabled = true
     try {
+      if (!$('#name').value.trim()) throw Error('请输入订阅名称')
       await api('save', formData())
       modal.close()
       filter = 'all'
@@ -397,30 +543,21 @@ function editor(
       await sync(true)
       toast('订阅已保存')
     } catch (e) {
-      if ($('#report')) $('#report').textContent = e.message
-      else toast(e.message)
+      if ($('#report')) {
+        $('#report').textContent = e.message
+        $('#report').scrollIntoView({ block: 'nearest' })
+      } else toast(e.message)
     } finally {
       btn.disabled = false
     }
   }
   $('#name').focus({ preventScroll: true })
 }
-function formData() {
-  const ua = {}
-  for (const k of keys) if ($('#on' + k).checked) ua[k] = $('#ua' + k).value.trim()
-  return {
-    ...editing,
-    name: $('#name').value.trim(),
-    source: $('#source').value.trim(),
-    override: $('#override').value.trim(),
-    interval: interval(),
-    enabled: $('#enabled').checked,
-    ua,
-  }
-}
+const formData = () => $('#editor').readSource()
 function detailBody(f) {
   const queued = f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() && v.lease <= Date.now())
   return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示统一链接二维码')}${button('copy', '复制统一链接', 'copy', 'primary')}</div>
+ <small class="meta">${f.mode === 'convert' ? '自动转换' : '原样托管'} · ${localFeed(f) ? '编辑订阅可替换内容' : '按客户端分发'}</small>
  ${queued ? '<small style="margin-top:12px">定时任务每分钟处理一个版本，同一来源至少间隔 45 秒。状态会自动更新，无需重复刷新。</small>' : ''}
  <div class="versions">${f.versions
    .map(
@@ -428,25 +565,33 @@ function detailBody(f) {
        v,
      ) => `<section data-kind="${v.kind}"><header><b>${kinds[v.kind]}</b>${badge(status({ ...f, versions: [v] }))}<div class="actions">
  ${button('copy', '复制链接', 'copy', 'copybtn', `aria-label="复制 ${kinds[v.kind]} 专用链接" title="复制 ${kinds[v.kind]} 专用链接"`)}
- ${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
+ ${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${localFeed(f) ? '' : tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
  <div class="kv">${[
-   ['上次尝试', date(v.attempt)],
-   ['上次成功', date(v.ok)],
+   ...(localFeed(f)
+     ? [['上次保存', date(v.ok)]]
+     : [
+         ['上次尝试', date(v.attempt)],
+         ['上次成功', date(v.ok)],
+         [
+           '下次刷新',
+           f.enabled
+             ? v.lease > Date.now()
+               ? '刷新中'
+               : v.due && v.due <= Date.now()
+                 ? '已排队'
+                 : date(v.due)
+             : '已暂停',
+         ],
+       ]),
    [
-     '下次刷新',
-     f.enabled
-       ? v.lease > Date.now()
-         ? '刷新中'
-         : v.due && v.due <= Date.now()
-           ? '已排队'
-           : date(v.due)
-       : '已暂停',
+     '当前缓存',
+     v.ok ? v.format + ' · ' + size(v.bytes) + (v.count == null ? '' : ' · ' + v.count + ' 节点') : '暂无',
    ],
-   ['当前缓存', v.ok ? v.format + ' · ' + size(v.bytes) + ' · ' + v.count + ' 节点' : '暂无'],
  ]
    .map(([a, b]) => `<div><small>${a}</small>${b}</div>`)
    .join('')}</div>
- ${v.error ? `<div class="note">${esc(v.error)}${v.failures ? ' · 连续失败 ' + v.failures + ' 次' : ' · 上次失败'}${v.ok ? '，已保留上次缓存' : ''}</div>` : ''}</section>`,
+ ${localFeed(f) ? '' : `<small class="meta">${v.manual ? '指定 UA' : '自动匹配 UA'} · ${esc(v.matchedUa || '尚未匹配')}${v.pendingUa ? '，下次尝试 ' + esc(v.pendingUa) : ''}</small>`}
+ ${v.error && !v.pendingUa ? `<div class="note">${esc(v.error)}${v.failures ? ' · 连续失败 ' + v.failures + ' 次' : ' · 上次失败'}${v.ok ? '，已保留上次缓存' : ''}</div>` : ''}</section>`,
    )
    .join('')}</div></div>`
 }
@@ -497,15 +642,16 @@ function settingsPage() {
  <div><section><h2>安全与会话</h2><p>在 Cloudflare 的 Worker 密钥中修改 ADMIN_PASSWORD。变更后需重新登录。</p>
  <label>新登录会话的有效期<select id="hours">${options([1, 12, 24, 168, 720], s.hours, (n) => freq(n * 60))}</select></label>
  <div class="actions">${button('revoke', '退出其他设备')}${button('saveSettings', '保存设置', '', 'primary')}</div></section>
- <section><h2>订阅备份</h2><p>备份含原始链接及访问令牌，请妥善保管。导入只添加新订阅，跳过重复地址或令牌，不覆盖系统设置和缓存。</p>
+ <section><h2>订阅备份</h2><p>备份含原始链接、文件内容及访问令牌，请妥善保管。导入只添加新订阅，跳过重复地址或令牌，不覆盖系统设置和缓存。</p>
  <div class="actions">${button('backup', '导出备份', 'download')}${button('import', '导入备份', 'upload')}</div><input hidden type="file" id="restore" accept="application/json,.json"></section></div></div>`
   $('#restore').onchange = async (e) => {
     const file = e.target.files[0]
     if (!file) return
     try {
-      if (file.size > 524288) throw Error('文件超过 512 KB')
+      if (file.size > 64 * 1024 * 1024) throw Error('文件超过 64 MiB')
       const backup = JSON.parse(await file.text())
-      if (!Array.isArray(backup?.items)) throw Error('备份格式不正确')
+      if (backup?.version !== 1 || !Array.isArray(backup?.items) || backup.items.length > 30)
+        throw Error('备份格式不正确')
       confirmAction(
         '导入订阅',
         '即将导入 ' + backup.items.length + ' 条配置。请确认备份来自可信来源，启用的订阅会自动请求上游。',
@@ -591,11 +737,13 @@ async function handle(b) {
       $('#override').focus()
       break
     case 'test': {
-      $('#report').textContent = '正在测试…'
+      $('#report').textContent = '正在检查…'
       const report = await api('test', { ...formData(), kind: $('#testKind').value })
       if ($('#report'))
         $('#report').textContent =
-          report.error || `成功 · ${report.format} · ${report.count} 个节点 · ${size(report.size)}`
+          (report.error ||
+            `${report.format} · ${size(report.size)}${report.count == null ? '' : ' · ' + report.count + ' 个节点'}`) +
+          (report.ua ? ' · UA ' + report.ua : '')
       break
     }
     case 'refresh':
@@ -695,7 +843,9 @@ async function handle(b) {
       $('#restore').click()
       break
     case 'restore': {
-      const result = await api('restore', modal.backup)
+      const result = { added: 0 }
+      for (const item of modal.backup.items)
+        result.added += (await api('restore', { version: 1, items: [item] })).added
       modal.backup = null
       modal.close()
       await sync(true)
