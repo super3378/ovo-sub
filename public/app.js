@@ -53,7 +53,8 @@ document.documentElement.dataset.theme =
   localStorage.theme || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
 let data,
   page = 'home',
-  logs = [],
+  logs = null,
+  logsFailed = false,
   filter = 'all',
   query = '',
   timer,
@@ -108,7 +109,7 @@ function dialog(title, content, foot = '') {
   if (!modal.open) modal.showModal()
   modal.scrollTop = 0
 }
-async function api(path, payload = {}) {
+async function api(path, payload = {}, requestVersion) {
   const res = await fetch('/api/' + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -121,7 +122,8 @@ async function api(path, payload = {}) {
     throw Error('服务连接失败，请稍后再试')
   }
   if (!res.ok) {
-    if (res.status === 401 && path !== 'login') login()
+    if (res.status === 401 && path !== 'login' && (requestVersion == null || requestVersion === version))
+      login()
     throw Error(value.error || '请求失败')
   }
   return value
@@ -138,7 +140,8 @@ function login(error = '') {
   modal.innerHTML = ''
   modal.backup = null
   editing = null
-  logs = []
+  logs = null
+  logsFailed = false
   query = ''
   filter = 'all'
   page = 'home'
@@ -180,33 +183,54 @@ function schedule() {
     timer = setTimeout(
       () => {
         if (!canPoll()) schedule()
-        else
-          sync().catch(() => {
-            if ($('#sync')) $('#sync').textContent = '同步失败'
-            schedule()
-          })
+        else sync().catch(() => {}) // sync shows the failure and schedules the retry.
       },
-      data.items.some(
-        (f) =>
-          f.enabled &&
-          !(f.limitedUntil > Date.now() + 45000) &&
-          f.versions.some((v) => v.lease > Date.now() || (v.due != null && v.due <= Date.now() + 45000)),
-      )
+      // Only the home page refreshes the job state used for fast polling.
+      page === 'home' &&
+        data.items.some(
+          (f) =>
+            f.enabled &&
+            !(f.limitedUntil > Date.now() + 45000) &&
+            f.versions.some((v) => v.lease > Date.now() || (v.due != null && v.due <= Date.now() + 45000)),
+        )
         ? 2000
         : 45000,
     )
 }
 async function sync(full = false) {
+  clearTimeout(timer)
   const v = ++version
-  const [next, events] = await Promise.all([api('state'), page === 'clock' ? api('logs') : null])
-  if (v !== version) return
-  // A request started in the list may finish after an editor or confirmation opens.
-  if (!full && modal.open && !detailId()) return schedule()
-  data = next
-  if (events) logs = events
-  if (full || !$('main')) layout()
-  else if (page !== 'settings') {
+  const isLog = page === 'clock'
+  if ($('#sync')) $('#sync').textContent = '同步中…'
+  if (isLog && logsFailed) {
+    logsFailed = false
     updateList()
+  }
+  let next
+  try {
+    next = await api(isLog ? 'logs' : 'state', {}, v)
+  } catch (error) {
+    if (v !== version) return
+    if ($('#sync')) $('#sync').textContent = '同步失败'
+    if (isLog && logs === null) {
+      logsFailed = true
+      updateList()
+    }
+    schedule()
+    throw error
+  }
+  if (v !== version) return
+  // Don't replace a draft or advance its revision while the user is editing.
+  if (!full && ((modal.open && !detailId()) || $('.settings[data-dirty]'))) {
+    $('#sync').textContent = '已暂停同步'
+    return schedule()
+  }
+  if (isLog) logs = next
+  else data = next
+  if (full || !$('main')) layout()
+  else {
+    if (page === 'settings') settingsPage()
+    else updateList()
     $('#sync').innerHTML = icon('cloud') + ' 已同步'
     const id = detailId()
     if (id) {
@@ -216,6 +240,7 @@ async function sync(full = false) {
     }
   }
   schedule()
+  return true
 }
 function traffic(f) {
   const field = f.versions.find((v) => v.traffic)?.traffic
@@ -298,6 +323,10 @@ function updateList() {
   if (home) {
     $('.stats').innerHTML = cards()
     $('[data-act=refreshAll]').disabled = !data.items.some((f) => f.enabled && !localFeed(f))
+  }
+  if (!home && logs === null) {
+    $('#rows').innerHTML = `<div class="empty" role="status">${logsFailed ? '日志加载失败，请点击刷新日志重试' : '正在加载日志…'}</div>`
+    return
   }
   const arr = (home ? data.items : logs).filter(
     (f) =>
@@ -653,6 +682,8 @@ function settingsPage() {
  <div class="actions">${button('revoke', '退出其他设备')}${button('saveSettings', '保存设置', '', 'primary')}</div></section>
  <section><h2>订阅备份</h2><p>备份含原始链接、文件内容及访问令牌，请妥善保管。导入只添加新订阅，跳过重复地址或令牌，不覆盖系统设置和缓存。</p>
  <div class="actions">${button('backup', '导出备份', 'download')}${button('import', '导入备份', 'upload')}</div><input hidden type="file" id="restore" accept="application/json,.json"></section></div></div>`
+  const form = $('.settings')
+  form.oninput = form.onchange = () => (form.dataset.dirty = 'true')
   $('#restore').onchange = async (e) => {
     const file = e.target.files[0]
     if (!file) return
@@ -700,18 +731,14 @@ async function handle(b) {
       modal.close()
       break
     case 'nav': {
-      const prev = page
+      if (page === b.dataset.page) break
       page = b.dataset.page
       filter = 'all'
       query = ''
       logPage = 0
-      try {
-        await sync(true)
-        window.scrollTo(0, 0)
-      } catch (e) {
-        if (data) page = prev
-        throw e
-      }
+      layout()
+      window.scrollTo(0, 0)
+      await sync()
       break
     }
     case 'stat':
@@ -728,8 +755,7 @@ async function handle(b) {
       updateList()
       break
     case 'reload':
-      await sync()
-      toast('已更新日志')
+      if (await sync()) toast('已更新日志')
       break
     case 'add':
       editor()
@@ -818,6 +844,7 @@ async function handle(b) {
       toast(act === 'do-delete' ? '已删除订阅' : '链接已重置，请重新复制')
       break
     case 'defaults':
+      $('.settings').dataset.dirty = 'true'
       keys.forEach((k) => ($('#ua' + k).value = data.agents[k]))
       break
     case 'saveSettings':
