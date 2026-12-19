@@ -11,7 +11,8 @@ import {
 } from './feed.js'
 
 export const random = () => crypto.randomUUID().replaceAll('-', '')
-export const sql = (db, query, ...args) => (args.length ? db.prepare(query).bind(...args) : db.prepare(query))
+export const sql = (db, query, ...args) =>
+  args.length ? db.prepare(query).bind(...args) : db.prepare(query)
 const schema = [
   'CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY,data TEXT NOT NULL,rev TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY,expires INTEGER NOT NULL)',
@@ -23,12 +24,6 @@ const schema = [
  failures INTEGER DEFAULT 0,due INTEGER,ticket TEXT,lease INTEGER DEFAULT 0,PRIMARY KEY(feed,kind))`,
   'CREATE TABLE IF NOT EXISTS local_inputs(feed TEXT PRIMARY KEY REFERENCES feeds(id) ON DELETE CASCADE,data TEXT NOT NULL)',
   'CREATE TABLE IF NOT EXISTS ua_match(feed TEXT,kind TEXT,base TEXT,winner TEXT,cursor INTEGER DEFAULT 0,PRIMARY KEY(feed,kind),FOREIGN KEY(feed,kind) REFERENCES variants(feed,kind) ON DELETE CASCADE)',
-  `CREATE TABLE IF NOT EXISTS node_books(
-    source TEXT PRIMARY KEY, feed TEXT REFERENCES feeds(id) ON DELETE CASCADE,
-    kind TEXT, stamp INTEGER, rev TEXT NOT NULL, items TEXT NOT NULL, issues TEXT NOT NULL)`,
-  `CREATE TABLE IF NOT EXISTS collections(
-    id TEXT PRIMARY KEY, name TEXT NOT NULL, token TEXT UNIQUE NOT NULL,
-    rev TEXT NOT NULL, members TEXT NOT NULL, created INTEGER NOT NULL)`,
   'CREATE INDEX IF NOT EXISTS schedule ON variants(due)',
   'CREATE TABLE IF NOT EXISTS cooldowns(host TEXT PRIMARY KEY,until_ms INTEGER NOT NULL)',
   'CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY,feed TEXT REFERENCES feeds(id) ON DELETE CASCADE,kind TEXT,time INTEGER,elapsed INTEGER,error TEXT,bytes INTEGER,count INTEGER)',
@@ -193,7 +188,9 @@ export async function saveFeed(db, data, own, restoreToken) {
       continue
     }
     if (!exists)
-      ops.push(sql(db, 'INSERT INTO variants(feed,kind,due) SELECT ?,?,? WHERE ' + guard, id, k, t, id, rev))
+      ops.push(
+        sql(db, 'INSERT INTO variants(feed,kind,due) SELECT ?,?,? WHERE ' + guard, id, k, t, id, rev),
+      )
     else {
       const refresh = changed || old.config.ua[k] !== c.ua[k] || (!old.config.enabled && c.enabled)
       if (changed || old.config.ua[k] !== c.ua[k])
@@ -265,7 +262,13 @@ export function releaseHost(db, host, lock, started, cooldown) {
       host,
       Date.now() + cooldown,
     )
-  return sql(db, 'UPDATE cooldowns SET until_ms=? WHERE host=? AND until_ms=?', started + spacing, host, lock)
+  return sql(
+    db,
+    'UPDATE cooldowns SET until_ms=? WHERE host=? AND until_ms=?',
+    started + spacing,
+    host,
+    lock,
+  )
 }
 
 function claim(db, job, now, lock) {
@@ -497,7 +500,6 @@ export async function restore(db, data, own) {
       .results,
     seen = new Set(existing.map((r) => r.token)),
     sources = new Set(existing.map((r) => r.source))
-  for (const row of (await sql(db, 'SELECT token FROM collections').all()).results) seen.add(row.token)
   let added = 0
   for (const c of entries) {
     if (seen.has(c.token) || (c.source && sources.has(c.source))) continue

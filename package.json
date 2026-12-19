@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "wrangler dev",
     "test": "node --test",
-    "check": "node --check public/app.js && node --check public/library.js && npm test && wrangler deploy --dry-run",
+    "check": "node --check public/app.js && npm test && wrangler deploy --dry-run",
     "deploy": "wrangler deploy"
   },
   "devDependencies": {

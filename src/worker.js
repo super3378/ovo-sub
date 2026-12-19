@@ -1,12 +1,3 @@
-import {
-  catalog,
-  changeCollection,
-  collectionOutput,
-  collections,
-  libraryBackup,
-  restoreBook,
-  restoreGroup,
-} from './library.js'
 import { renderSVG } from 'uqr'
 import {
   Problem,
@@ -84,14 +75,13 @@ async function quota(db, id, limit, period) {
 async function deliver(req, db, token, fixedKind) {
   // Only the universal URL can fall back to a different enabled profile.
   const selector = fixedKind ? 'AND v.kind=?' : "ORDER BY (v.kind=?) DESC,(v.kind='clash') DESC,v.kind"
-  let row = await sql(
+  const row = await sql(
     db,
     `SELECT v.kind,v.body,v.traffic,v.format FROM feeds f JOIN variants v ON v.feed=f.id
  WHERE f.token=? AND f.enabled=1 ${selector} LIMIT 1`,
     token,
     fixedKind || client(req.headers.get('User-Agent') || ''),
   ).first()
-  if (!row) row = await collectionOutput(db, token, fixedKind || client(req.headers.get('User-Agent') || ''))
   if (!row) return text('Not found', 404)
   if (!row.body) return text('Subscription not ready', 503, { 'Retry-After': '120' })
   const headers = {
@@ -166,26 +156,12 @@ async function admin(req, url, env, ctx) {
     '请先登录',
     401,
   )
-  const data = await payload(
-    ['test', 'save', 'restore', 'catalog', 'restoreBook'].includes(action) ? 2097152 : 524288,
-  )
+  const data = await payload(['test', 'save', 'restore'].includes(action) ? 2097152 : 524288)
   const kick = (id = '', kind = '') =>
     ctx.waitUntil(runBatch(db, { id, kind }).catch(() => console.warn('Refresh postponed until next tick')))
   const id = data.id
   if (id != null) check(typeof id === 'string' && /^[a-f0-9]{32}$/.test(id), '订阅编号无效')
   switch (action) {
-    case 'catalog':
-      return json(await catalog(db, data))
-    case 'collections':
-      return json(await collections(db))
-    case 'collection':
-      return json(await changeCollection(db, data))
-    case 'libraryBackup':
-      return json(await libraryBackup(db))
-    case 'restoreBook':
-      return json(await restoreBook(db, data))
-    case 'restoreGroup':
-      return json(await restoreGroup(db, data))
     case 'state':
       return json(await state(db))
     case 'logs':
@@ -205,10 +181,7 @@ async function admin(req, url, env, ctx) {
       return json({ body: row.body })
     }
     case 'qr': {
-      const row = data.collection
-        ? await sql(db, 'SELECT token FROM collections WHERE id=?', id).first()
-        : await getFeed(db, id)
-      check(row, '订阅已删除', 404)
+      const row = await getFeed(db, id)
       return json({ svg: renderSVG(url.origin + '/sub/' + row.token, { border: 4 }) })
     }
     case 'test': {
