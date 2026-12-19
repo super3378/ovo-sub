@@ -1332,7 +1332,7 @@ dialog #toast {
     font-size: 12px;
   }
 }
-@media (max-width: 370px) {
+@media (max-width: 440px) {
   .versions header .actions {
     grid-area: 2/1/3/3;
     width: 100%;
@@ -1439,5 +1439,319 @@ dialog #toast {
   }
   .source-tabs button {
     font-size: 12px;
+  }
+}
+
+/* Node library and collection editor */
+.lib-filters,
+.node-line,
+.group-line {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  padding: 15px 22px;
+}
+.lib-filters {
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(130px, 0.6fr) minmax(112px, 0.5fr);
+  padding-top: 22px;
+  padding-bottom: 10px;
+}
+.lib-filters .input-icon,
+.node-line > *,
+.group-line > * {
+  min-width: 0;
+}
+#lib-hint,
+.lib-context,
+.group-note,
+.node-edit p,
+.group-info p {
+  color: var(--muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#lib-hint {
+  padding: 0 22px 15px;
+}
+#lib-hint details {
+  color: var(--red);
+  margin-top: 6px;
+}
+#lib-hint summary,
+.node-edit summary {
+  cursor: pointer;
+}
+.node-entry,
+.lib-tools,
+.group-info > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.node-entry,
+.group-note,
+.node-edit details,
+.node-edit p,
+.group-info p,
+.node-edit .actions {
+  margin-top: 15px;
+}
+.group-info > div:not(:first-child) {
+  justify-content: space-between;
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+#lib-selection {
+  background: color-mix(in srgb, var(--paper) 50%, var(--bg));
+  border-top: 1px solid var(--line);
+  padding: 10px 22px;
+}
+.lib-tools {
+  justify-content: space-between;
+  font-size: 13px;
+  color: var(--muted);
+}
+.lib-tools .actions {
+  gap: 6px;
+}
+.lib-tools .primary {
+  padding: 0 13px;
+}
+.lib-tools .pick-count {
+  color: var(--accent);
+  padding: 0 11px;
+}
+.pick-count[aria-pressed='true'] {
+  background: var(--mint);
+  border-color: var(--accent);
+}
+.node-line {
+  grid-template-columns: 19px minmax(140px, 1.5fr) minmax(115px, 0.7fr) minmax(100px, 1fr) 75px 80px;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+  padding-block: 12px;
+}
+.node-line:has(input:checked) {
+  background: color-mix(in srgb, var(--mint) 65%, var(--paper));
+}
+.node-line input {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.node-name,
+.node-name:hover {
+  padding: 0;
+  border: 0;
+  text-align: left;
+  background: none;
+  display: block;
+}
+.node-name:hover b {
+  color: var(--accent);
+}
+.node-name b,
+.group-line b {
+  font-size: 14px;
+}
+.node-name b,
+.node-name small,
+.node-origin,
+.group-line b {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.node-name small,
+.group-line small {
+  display: block;
+  margin-top: 3px;
+  font-weight: 400;
+}
+.node-origin {
+  color: var(--muted);
+}
+.node-protocol {
+  font-size: 12px;
+  color: var(--blue);
+  font-weight: 600;
+}
+.node-line .badge {
+  justify-self: start;
+}
+.node-line .actions,
+.group-line .actions {
+  gap: 3px;
+  justify-content: flex-end;
+}
+.node-edit textarea {
+  font: 13px/1.6 monospace;
+  margin-top: 10px;
+}
+.node-edit details {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--bg);
+}
+.group-line {
+  grid-template-columns: 38px 1fr auto;
+  border-top: 1px solid var(--line);
+  padding-block: 19px;
+}
+.versions header {
+  flex-wrap: wrap;
+}
+@media (max-width: 1010px) {
+  .lib-filters {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .node-line {
+    grid-template-columns: 20px minmax(0, 1fr) 135px 74px 80px;
+    gap: 5px 10px;
+  }
+  .node-line > :is(input, .node-name, .badge, .actions) {
+    grid-row: 1 / 3;
+  }
+  .node-line .badge {
+    grid-column: 4;
+  }
+  .node-line .actions {
+    grid-column: 5;
+  }
+  .node-origin,
+  .node-protocol {
+    grid-column: 3;
+  }
+}
+@media (max-width: 720px) {
+  nav {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0;
+  }
+  nav button {
+    padding: 5px 0;
+    font-size: clamp(10px, 3vw, 12px);
+  }
+  .rail {
+    padding-inline: 5px;
+  }
+  .lib-filters,
+  .node-line,
+  .group-line,
+  #lib-selection,
+  #lib-hint {
+    padding-inline: 14px;
+  }
+  .lib-filters {
+    gap: 8px;
+    padding-top: 14px;
+  }
+  .lib-tools {
+    gap: 4px;
+  }
+  .lib-tools .actions {
+    flex: 1 0 100%;
+    justify-content: space-between;
+  }
+  .lib-tools .primary {
+    margin-left: auto;
+    padding: 0 9px;
+  }
+  .node-line {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    gap: 5px 10px;
+    padding-block: 14px;
+  }
+  .node-line input {
+    grid-row: 1;
+    grid-column: 1;
+  }
+  .node-line .node-name {
+    grid-row: 1;
+    grid-column: 2;
+  }
+  .node-line .badge {
+    grid-row: 1;
+    grid-column: 3;
+    justify-self: end;
+  }
+  .node-origin {
+    grid-row: 3;
+    grid-column: 2;
+    font-size: 12px;
+  }
+  .node-protocol {
+    grid-row: 2;
+    grid-column: 2;
+  }
+  .node-line .actions {
+    grid-column: 3;
+    grid-row: 2 / 4;
+  }
+  .group-line {
+    grid-template-columns: 38px minmax(0, 1fr);
+    gap: 10px;
+  }
+  .group-line .actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+  .group-line .copybtn {
+    margin-right: auto;
+  }
+  #toast {
+    bottom: calc(84px + env(safe-area-inset-bottom));
+  }
+  dialog #toast {
+    bottom: 80px;
+  }
+  .node-edit input,
+  .node-edit textarea,
+  #group-name,
+  .lib-filters select,
+  .lib-filters input,
+  #node-content {
+    font-size: 16px;
+  }
+}
+@media (max-width: 470px) {
+  .lib-filters > :nth-child(-n + 2) {
+    grid-column: 1 / -1;
+  }
+  .group-info .share button {
+    padding-inline: 8px;
+    font-size: 13px;
+  }
+  .group-info .share {
+    gap: 4px;
+  }
+  .node-entry {
+    gap: 5px;
+  }
+  .node-entry small {
+    font-size: 11px;
+  }
+}
+
+.lib-heading .tool svg {
+  display: block;
+}
+.lib-heading .tool {
+  padding: 0;
+}
+.group-info > div:not(:first-child) > .copybtn {
+  margin-left: auto;
+}
+@media (max-width: 390px) {
+  .lib-tools .primary svg {
+    display: none;
+  }
+  .group-info .share .primary {
+    flex: 1;
   }
 }

@@ -241,7 +241,7 @@ function validate(n) {
   }
   return n
 }
-function parseInput(raw) {
+export function parseInput(raw, warnings) {
   let s = raw.trim()
   if (!s || s.startsWith('<')) throw new Problem('内容为空或为网页')
   if (!s.includes('://') && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
@@ -263,12 +263,13 @@ function parseInput(raw) {
     } catch {
       throw new Problem('无法解析 YAML 或 JSON，请检查文件内容')
     }
-    check(
-      !Object.keys(doc?.['proxy-providers'] || {}).length,
-      '包含外部节点提供器，请选择原样托管或提供内嵌节点',
-    )
+    if (Object.keys(doc?.['proxy-providers'] || {}).length) {
+      check(warnings, '包含外部节点提供器，请选择原样托管或提供内嵌节点')
+      warnings.push('未读取外部节点提供器')
+    }
     sing = Array.isArray(doc?.outbounds)
     entries = sing ? doc.outbounds : doc?.proxies || doc
+    if (entries?.server && entries?.type) entries = [entries]
     if (Array.isArray(entries)) entries = entries.filter((v) => !builtin.includes(v?.type))
   }
   check(
@@ -277,33 +278,33 @@ function parseInput(raw) {
   )
   check(entries.length <= 500, '基础转换单次最多 500 个节点')
   let expanded = 0
-  const names = new Set(['手动选择', '自动测速', '故障转移', 'DIRECT', 'REJECT', 'GLOBAL'])
-  return entries.map((v, i) => {
-    try {
-      const n = validate(
-        typeof v === 'string' ? parseUri(v) : fromConfig(v, sing || v?.server_port != null),
-      )
-      expanded += JSON.stringify(n).length
-      check(expanded <= 2097152, '展开后内容过大')
-      const base = n.name || n.type + ' ' + (i + 1)
-      let name = base,
-        j = 2
-      while (names.has(name)) name = base + ' (' + j++ + ')'
-      n.name = name
-      names.add(name)
-      return n
-    } catch (e) {
-      throw new Problem(
-        '第 ' +
-          (i + 1) +
-          ' 个节点' +
-          (e instanceof Problem ? '：' + e.message : '格式错误') +
-          '，可改用原样托管',
-      )
-    }
-  })
+  return entries
+    .map((v, i) => {
+      try {
+        const n = validate(
+          typeof v === 'string' ? parseUri(v) : fromConfig(v, sing || v?.server_port != null),
+        )
+        expanded += JSON.stringify(n).length
+        check(expanded <= 2097152, '展开后内容过大')
+        n.name = n.name || n.type + ' ' + (i + 1)
+        return warnings ? cleanNode(n) : n
+      } catch (e) {
+        if (warnings) {
+          warnings.push('第 ' + (i + 1) + ' 项' + (e instanceof Problem ? '，' + e.message : '格式错误'))
+          return null
+        }
+        throw new Problem(
+          '第 ' +
+            (i + 1) +
+            ' 个节点' +
+            (e instanceof Problem ? '：' + e.message : '格式错误') +
+            '，可改用原样托管',
+        )
+      }
+    })
+    .filter(Boolean)
 }
-function asUri(n) {
+export function asUri(n) {
   const label = '#' + q(n.name)
   const host = (n.server.includes(':') ? '[' + n.server + ']' : n.server) + ':' + n.port
   if (n.type === 'ss')
@@ -460,7 +461,44 @@ function render(nodes, kind) {
   return base64(nodes.map(asUri).join('\n'))
 }
 export function convert(source, targets) {
-  const nodes = parseInput(source)
+  return encodeNodes(parseInput(source), targets)
+}
+
+// Never trust edited or restored values as already-normalized protocol fields.
+const nodeKeys = new Set(
+  (
+    'name type server port network password uuid cipher alterId tls sni fp alpn insecure flow ' +
+    'publicKey shortId host path service obfs obfsPassword congestion relay'
+  ).split(' '),
+)
+export function cleanNode(value) {
+  check(value && safe(value.name) && safe(value.type), '请填写节点名称和协议')
+  for (const [key, v] of Object.entries(value)) {
+    check(nodeKeys.has(key), '包含未知节点参数')
+    check(
+      v == null ||
+        typeof v === 'string' ||
+        (['port', 'alterId'].includes(key) && typeof v === 'number') ||
+        (['tls', 'insecure'].includes(key) && typeof v === 'boolean') ||
+        (key === 'alpn' && Array.isArray(v)),
+      '节点参数类型错误',
+    )
+  }
+  const n = validate({ ...value })
+  check(n.name.trim() && n.server && !/[\[\]]/.test(n.server), '名称或服务器地址无效')
+  check(!n.shortId || n.publicKey, 'Short ID 需要 REALITY 公钥')
+  return n
+}
+export function encodeNodes(input, targets) {
+  check(input.length && input.length <= 500, '请选择 1–500 个节点')
+  const names = new Set(['手动选择', '自动测速', '故障转移', 'DIRECT', 'REJECT', 'GLOBAL'])
+  const nodes = input.map((node) => {
+    let name = node.name,
+      i = 2
+    while (names.has(name)) name = node.name + ' (' + i++ + ')'
+    names.add(name)
+    return { ...node, name }
+  })
   const output = {}
   for (const kind of targets) {
     const body = render(nodes, kind),

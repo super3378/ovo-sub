@@ -74,7 +74,7 @@ const login = async () =>
 beforeEach(async () => {
   await init(db)
   raw.exec(
-    'DELETE FROM feeds;DELETE FROM cooldowns;DELETE FROM limits;DELETE FROM sessions;DELETE FROM settings',
+    'DELETE FROM node_books;DELETE FROM collections;DELETE FROM feeds;DELETE FROM cooldowns;DELETE FROM limits;DELETE FROM sessions;DELETE FROM settings',
   )
 })
 test('validates content by profile, including providers', () => {
@@ -475,4 +475,185 @@ test('old pending work, expired leases and previous cooldowns recover on cron wi
   assert.equal(await runBatch(db, { wait, request, scheduled: true }), 2)
   assert.equal(await (await sub(token)).text(), yaml)
   assert.equal(await (await sub(token + '/v2rayn')).text(), list)
+})
+
+async function dashboard() {
+  const cookie = await login()
+  return async (name, data = {}, status = 200) => {
+    const response = await api(name, data, cookie)
+    const result = await response.json()
+    assert.equal(response.status, status, JSON.stringify(result.error))
+    return result
+  }
+}
+const link1 = 'anytls://first@node.example.org:443?sni=example.org#HK'
+const link2 = 'vless://demo@jp.example.org:8443?security=reality&pbk=key&sid=cd#HK'
+const localConfig = (content) => ({ name: 'Nodes', origin: 'paste', mode: 'raw', content, ua: { clash: '' } })
+const importOne = (post) => post('catalog', { source: 'manual', op: 'import', content: link2 })
+const keyOf = (book, i = 0) => book.source + '/' + book.items[i].id
+const editRef = (book) => ({ source: book.source, id: book.items[0].id, rev: book.rev })
+test('mixed sources, isolated edits, credential rotation, removal, reappearance and revocation', async () => {
+  const post = await dashboard()
+  const { id } = await post('save', localConfig(link1))
+  const feed = await getFeed(db, id)
+  const source = id + '.clash'
+  const a = await post('catalog', { source })
+  assert.equal(a.items.length, 1)
+  assert.doesNotMatch(JSON.stringify(a), /first/)
+  const b = await importOne(post)
+  const members = [keyOf(a), keyOf(b)]
+  await post('collection', { name: 'Combined', members })
+  const [group] = await post('collections')
+  const download = (kind = '') => sub(group.token + kind)
+  assert.match(await (await download()).text(), /HK \(2\)/)
+  assert.match(await (await download('/singbox')).text(), /public_key/)
+  assert.match(atob(await (await download('/v2rayn')).text()), /security=reality/)
+  assert.match(atob(await (await sub(group.token, 'Shadowrocket')).text()), /anytls:/)
+  const { node } = await post('catalog', { ...editRef(a), op: 'detail' })
+  await post('catalog', { ...editRef(a), op: 'edit', node: { ...node, name: 'custom', port: 8888 } })
+  await post('catalog', { ...editRef(a), op: 'remove' }, 409)
+  assert.equal(await (await sub(feed.token)).text(), link1)
+  async function update(content) {
+    await post('save', { ...localConfig(content), id, rev: (await getFeed(db, id)).rev })
+  }
+  await update(link1.replace('first', 'second'))
+  const result = await (await download()).text()
+  assert.match(result, /custom/)
+  assert.match(result, /8888/)
+  assert.match(result, /second/)
+  const modified = await post('catalog', { source })
+  const removed = await post('catalog', { ...editRef(modified), op: 'remove' })
+  assert.doesNotMatch(await (await download()).text(), /custom/)
+  await update(link2)
+  assert.doesNotMatch(await (await download()).text(), /custom/)
+  await update(link1)
+  const back = await post('catalog', { source })
+  assert.equal(keyOf(back), keyOf(removed))
+  assert.equal(back.items[0].off, true)
+  const enabled = await post('catalog', { ...editRef(back), op: 'enable' })
+  await post('catalog', { ...editRef(enabled), op: 'reset' })
+  assert.match(await (await download()).text(), /first/)
+  await post('collection', { ...group, name: 'Changed', members: [keyOf(a)] })
+  await post('collection', { ...group, op: 'delete' }, 409)
+  assert.doesNotMatch(await (await download()).text(), /vless/)
+  await post('delete', { id, rev: (await getFeed(db, id)).rev })
+  assert.equal((await download()).status, 503)
+  await post('collection', { ...(await post('collections'))[0], op: 'rotate' })
+  assert.equal((await download()).status, 404)
+  await post('collection', { ...(await post('collections'))[0], op: 'delete' })
+  assert.equal((await post('collections')).length, 0)
+})
+
+test('catalog protects secrets, skips unsupported entries, validates edits, isolates client variants', async () => {
+  const post = await dashboard()
+  const { id } = await post('save', {
+    ...localConfig(link1 + '\nunsupported://x'),
+    ua: { clash: '', shadowrocket: '' },
+    overrides: { shadowrocket: link2 },
+  })
+  const a = await post('catalog', { source: id + '.clash' })
+  const b = await post('catalog', { source: id + '.shadowrocket' })
+  assert.equal(a.items.length, 1)
+  assert.equal(a.issues.length, 1)
+  assert.equal(b.items[0].reality, true)
+  assert.equal((await api('catalog', { source: a.source })).status, 401)
+  await post('catalog', { ...editRef(a), op: 'edit', node: { name: 'bad', type: 'anytls' } }, 400)
+  await post('collection', { name: 'bad', members: [] }, 400)
+  await post('collection', { name: 'bad', members: [keyOf(a).replace('clash', 'xxx')] }, 400)
+  await post('collection', { name: 'test', members: [keyOf(b)] })
+  const [group] = await post('collections')
+  await post('save', { ...localConfig(link1), id, rev: (await getFeed(db, id)).rev })
+  assert.equal((await sub(group.token)).status, 503)
+})
+
+test('restoring the node library preserves custom fields, manual nodes and group tokens', async () => {
+  const post = await dashboard()
+  const { id } = await post('save', localConfig(link1))
+  const a = await post('catalog', { source: id + '.clash' })
+  const manual = await importOne(post)
+  const { node } = await post('catalog', { ...editRef(a), op: 'detail' })
+  await post('catalog', { ...editRef(a), op: 'edit', node: { ...node, name: 'restored' } })
+  await post('collection', { name: 'saved', members: [keyOf(a), keyOf(manual)] })
+  const data = await post('backup')
+  const { books, groups } = await post('libraryBackup')
+  const token = groups[0].token
+  raw.exec('DELETE FROM feeds; DELETE FROM node_books; DELETE FROM collections')
+  await post('restore', data)
+  const mapping = {}
+  for (const book of books) mapping[book.source] = (await post('restoreBook', book)).source
+  const members = groups[0].members.map((key) => {
+    const [source, id] = key.split('/')
+    return mapping[source] + '/' + id
+  })
+  const group = { ...groups[0], members }
+  assert.equal((await post('restoreGroup', group)).added, 1)
+  assert.equal((await post('restoreGroup', group)).added, 0)
+  const output = await (await sub(token)).text()
+  assert.match(output, /restored/)
+  assert.match(output, /reality-opts/)
+  const again = await post('catalog', { source: 'manual' })
+  await post('catalog', { ...editRef(again), op: 'remove' })
+  assert.doesNotMatch(await (await sub(token)).text(), /reality-opts/)
+  assert.equal((await post('catalog', { source: 'manual' })).items.length, 0)
+})
+
+test('a remote refresh updates a group without opening the UI and failed updates preserve it', async () => {
+  const post = await dashboard()
+  const id = await saveFeed(db, { ...feed, mode: 'convert' })
+  const refresh = async (body) => {
+    raw.exec('DELETE FROM cooldowns')
+    await enqueue(db, id)
+    await runOne(db, async () => new Response(body))
+  }
+  await refresh(link1)
+  const book = await post('catalog', { source: id + '.clash' })
+  await post('collection', { name: 'daily', members: [keyOf(book)] })
+  const [group] = await post('collections')
+  await refresh(link1.replace('first', 'latest'))
+  await refresh('not valid')
+  assert.match(await (await sub(group.token)).text(), /latest/)
+  const saved = await getFeed(db, id)
+  await saveFeed(db, { ...saved.config, id, rev: saved.rev, enabled: false })
+  assert.equal((await sub(group.token)).status, 503)
+})
+
+test('old subscription caches are indexed on demand, partial parsing preserves the exact original', async () => {
+  const post = await dashboard()
+  const original =
+    'proxies:\n - {name: imported, type: trojan, server: example.org, port: 443, password: abc}\n' +
+    ' - {name: ignored, type: unknown, server: example.org, port: 1}\n' +
+    'proxy-providers:\n  outside: {type: http, url: "https://feed.example.org"}\n'
+  const id = await saveFeed(db, localConfig(original))
+  const token = (await getFeed(db, id)).token
+  assert.equal(raw.prepare('SELECT count(*) AS n FROM node_books').get().n, 0)
+  const a = await post('catalog', { source: id + '.clash' })
+  assert.equal(a.issues.length, 2)
+  assert.equal(a.items.length, 1)
+  await post('catalog', { ...editRef(a), op: 'remove' })
+  assert.equal(await (await sub(token + '/clash')).text(), original)
+  assert.equal(await (await sub(token)).text(), original)
+  await post('collection', { name: 'unavailable', members: [keyOf(a)] }, 400)
+})
+
+test('ambiguous replacement does not inherit a picked node, invalid edits never change a valid link', async () => {
+  const post = await dashboard()
+  const { id } = await post('save', localConfig(link1))
+  const a = await post('catalog', { source: id + '.clash' })
+  const { node } = await post('catalog', { ...editRef(a), op: 'detail' })
+  await post('collection', { name: 'unique', members: [keyOf(a)] })
+  const [group] = await post('collections')
+  for (const bad of [
+    { port: 99999 },
+    { name: 'x\nb' },
+    { network: 'xhttp' },
+    { password: '' },
+    { plugin: 'no' },
+  ])
+    await post('catalog', { ...editRef(a), op: 'edit', node: { ...node, ...bad } }, 400)
+  assert.match(await (await sub(group.token)).text(), /first/)
+  const replacement = ['other', 'third'].map((x) => link1.replace('#HK', '#' + x)).join('\n')
+  await post('save', { id, rev: (await getFeed(db, id)).rev, ...localConfig(replacement) })
+  assert.equal((await sub(group.token)).status, 503)
+  const next = await post('catalog', { source: a.source })
+  assert.equal(next.items.find((n) => n.id === a.items[0].id).missing, true)
 })

@@ -112,8 +112,29 @@ test('Worker and D1: login, refresh over a mocked network, scheduled run and 429
   const json = await (await mf.dispatchFetch(base + '/singbox')).json()
   assert.equal(json.outbounds[1].tls.server_name, 'example.org')
   assert.match(atob(await (await mf.dispatchFetch(base + '/v2rayn')).text()), /sni=example.org/)
+  const nodes = await post('catalog', { source: item.id + '.clash' })
+  const manual = await post('catalog', {
+    source: 'manual',
+    op: 'import',
+    content: 'anytls://different@node.example.org:443#demo',
+  })
+  const refs = [nodes, manual].map((book) => book.source + '/' + book.items[0].id)
+  await post('collection', { name: 'mixed', members: refs })
+  const [group] = await post('collections')
+  const combined = origin + '/sub/' + group.token
+  const combinedProfile = await (await mf.dispatchFetch(combined + '/singbox')).json()
+  assert.deepEqual(combinedProfile.outbounds[0].outbounds, ['demo', 'demo (2)'])
+  assert.match((await post('qr', { id: group.id, collection: true })).svg, /<svg/)
+  assert.equal((await mf.dispatchFetch(combined, { method: 'HEAD' })).status, 200)
+  assert.equal(
+    await (await mf.dispatchFetch(base)).text(),
+    (await post('preview', { id: item.id, kind: 'clash' })).body,
+  )
   await post('save', { ...local, mode: 'raw', id: item.id, rev: item.rev, content: 'new content' })
   assert.equal(await (await mf.dispatchFetch(base)).text(), 'new content')
+  const remaining = await (await mf.dispatchFetch(combined)).text()
+  assert.match(remaining, /anytls/)
+  assert.doesNotMatch(remaining, /trojan/)
   assert.equal(calls.length, 3)
   // Pending jobs from an earlier deployment remain valid. A rate-limited domain stays paused.
   const worker = await mf.getWorker('main')

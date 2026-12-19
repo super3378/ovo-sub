@@ -1,3 +1,4 @@
+import { createLibrary } from './library.js'
 const $ = (s) => document.querySelector(s)
 const root = $('#root'),
   modal = $('#modal')
@@ -46,7 +47,13 @@ const tool = (act, label, ico = act, extra = '') =>
 const logo = `<div class="logo"><img width="37" height="37" src="/icon.svg" alt="">OvO <span>Sub</span></div>`
 const kinds = { clash: 'Clash', shadowrocket: 'Shadowrocket', v2rayn: 'v2rayN', singbox: 'sing-box' }
 const localFeed = (f) => ['file', 'paste'].includes(f.origin)
-const pages = { home: '订阅管理', clock: '更新日志', settings: '系统设置' }
+const pages = {
+  home: '订阅管理',
+  layers: '节点管理',
+  link: '组合订阅',
+  clock: '更新日志',
+  settings: '系统设置',
+}
 const mode = () => document.documentElement.dataset.theme
 const themeButton = () => tool('theme', '切换明暗模式', mode() === 'dark' ? 'sun' : 'moon')
 document.documentElement.dataset.theme =
@@ -66,9 +73,7 @@ const date = (t) => {
   if (!t) return '—'
   const d = new Date(t),
     pad = (n) => String(n).padStart(2, '0')
-  return (
-    pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
-  )
+  return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
 }
 const freq = (m) =>
   !m ? '仅手动' : m % 1440 === 0 ? m / 1440 + ' 天' : m % 60 === 0 ? m / 60 + ' 小时' : m + ' 分钟'
@@ -82,8 +87,7 @@ const get = (id) => data.items.find((f) => f.id === id)
 const host = (f) => esc(f.host)
 function toast(msg) {
   const el = $('#toast')
-  if (el.parentNode !== (modal.open ? modal : document.body))
-    (modal.open ? modal : document.body).append(el)
+  if (el.parentNode !== (modal.open ? modal : document.body)) (modal.open ? modal : document.body).append(el)
   el.textContent = msg
   el.hidden = false
   clearTimeout(toastTimer)
@@ -131,7 +135,32 @@ async function api(path, payload = {}, requestVersion) {
 function waves() {
   return `<svg class="wave" viewBox="0 0 520 540" preserveAspectRatio="xMidYMax slice" aria-hidden="true">${Array.from({ length: 50 }, (_, i) => `<path d="M -45 ${326 + i * 5} C 148 ${120 + i * 10}, 296 ${665 - i * 8}, 564 ${136 + i * 7}" stroke="#94ffcf" fill="none" stroke-width="1.1" opacity="${0.25 + i * 0.009}"/>`).join('')}</svg>`
 }
+const isLibrary = () => page === 'layers' || page === 'link'
+const library = createLibrary({
+  $,
+  modal,
+  api,
+  dialog,
+  confirmAction,
+  icon,
+  esc,
+  button,
+  tool,
+  link,
+  kinds,
+  toast,
+  date,
+  go(target) {
+    modal.close()
+    page = target
+    version++
+    layout()
+    window.scrollTo(0, 0)
+    schedule()
+  },
+})
 function login(error = '') {
+  library.clear()
   version++
   data = null
   clearTimeout(timer)
@@ -176,7 +205,7 @@ function layout() {
   render()
 }
 const detailId = () => modal.open && modal.querySelector('[data-detail]')?.dataset.id
-const canPoll = () => !document.hidden && page !== 'settings' && (!modal.open || detailId())
+const canPoll = () => !isLibrary() && !document.hidden && page !== 'settings' && (!modal.open || detailId())
 function schedule() {
   clearTimeout(timer)
   if (data)
@@ -290,6 +319,7 @@ function row(f) {
  <div class="ops">${button('copy', '复制链接', 'copy', 'copybtn')}${localFeed(f) ? '' : tool('refresh', '刷新订阅', 'refresh', f.enabled ? '' : 'disabled')}${tool('edit', '编辑订阅')}${tool('detail', '详情与更多', 'more')}</div></article>`
 }
 function render() {
+  if (isLibrary()) return library.render(page)
   if (page === 'settings') return settingsPage()
   const home = page === 'home'
   $('main').innerHTML =
@@ -325,7 +355,8 @@ function updateList() {
     $('[data-act=refreshAll]').disabled = !data.items.some((f) => f.enabled && !localFeed(f))
   }
   if (!home && logs === null) {
-    $('#rows').innerHTML = `<div class="empty" role="status">${logsFailed ? '日志加载失败，请点击刷新日志重试' : '正在加载日志…'}</div>`
+    $('#rows').innerHTML =
+      `<div class="empty" role="status">${logsFailed ? '日志加载失败，请点击刷新日志重试' : '正在加载日志…'}</div>`
     return
   }
   const arr = (home ? data.items : logs).filter(
@@ -477,9 +508,7 @@ function editor(
     el.disabled = true
     try {
       if (file.size > 1048576) throw Error('单个文件最多 1 MiB')
-      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(
-        await file.arrayBuffer(),
-      )
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer())
       if (!form.isConnected) return
       if (!text.trim() || text.includes('\0')) throw Error('请选择非空 UTF-8 文本')
       if (k) overrides[k] = text
@@ -593,6 +622,7 @@ const formData = () => $('#editor').readSource()
 function detailBody(f) {
   const queued = f.enabled && f.versions.some((v) => v.due && v.due <= Date.now() && v.lease <= Date.now())
   return `<div data-detail data-id="${f.id}"><div class="share">${badge(status(f))}<span>${host(f)}</span>${tool('qr', '显示统一链接二维码')}${button('copy', '复制统一链接', 'copy', 'primary')}</div>
+ <div class="node-entry">${button('lib-open', '查看节点', 'layers')}<small>可选择节点创建组合订阅</small></div>
  <small class="meta">${f.mode === 'convert' ? '自动转换' : '原样托管'} · ${localFeed(f) ? '编辑订阅可替换内容' : '按客户端分发'}</small>
  ${f.enabled && f.limitedUntil > Date.now() ? `<div class="note">上游限流，${date(f.limitedUntil)} 后可继续刷新。已有缓存仍可使用。</div>` : queued ? '<small class="meta">不同域名并行刷新，同一域名的请求至少间隔 3.5 秒。状态会自动更新。</small>' : ''}
  <div class="versions">${f.versions
@@ -601,7 +631,7 @@ function detailBody(f) {
        v,
      ) => `<section data-kind="${v.kind}"><header><b>${kinds[v.kind]}</b>${badge(status({ ...f, versions: [v] }))}<div class="actions">
  ${button('copy', '复制链接', 'copy', 'copybtn', `aria-label="复制 ${kinds[v.kind]} 专用链接" title="复制 ${kinds[v.kind]} 专用链接"`)}
- ${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${localFeed(f) ? '' : tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
+ ${tool('lib-open', '查看此版本节点', 'layers', v.ok ? '' : 'disabled')}${tool('preview', '查看缓存', 'eye', v.ok ? '' : 'disabled')}${localFeed(f) ? '' : tool('refresh', '刷新此版本', 'refresh', f.enabled ? '' : 'disabled')}</div></header>
  <div class="kv">${[
    ...(localFeed(f)
      ? [['上次保存', date(v.ok)]]
@@ -664,11 +694,7 @@ function detail(f) {
   schedule()
 }
 function confirmAction(title, msg, act, extra = '', label = '确定') {
-  dialog(
-    title,
-    '<p>' + esc(msg) + '</p>',
-    button('close', '取消') + button(act, label, '', 'primary', extra),
-  )
+  dialog(title, '<p>' + esc(msg) + '</p>', button('close', '取消') + button(act, label, '', 'primary', extra))
 }
 function settingsPage() {
   const s = data.settings
@@ -680,7 +706,7 @@ function settingsPage() {
  <div><section><h2>安全与会话</h2><p>在 Cloudflare 的 Worker 密钥中修改 ADMIN_PASSWORD。变更后需重新登录。</p>
  <label>新登录会话的有效期<select id="hours">${options([1, 12, 24, 168, 720], s.hours, (n) => freq(n * 60))}</select></label>
  <div class="actions">${button('revoke', '退出其他设备')}${button('saveSettings', '保存设置', '', 'primary')}</div></section>
- <section><h2>订阅备份</h2><p>备份含原始链接、文件内容及访问令牌，请妥善保管。导入只添加新订阅，跳过重复地址或令牌，不覆盖系统设置和缓存。</p>
+ <section><h2>订阅备份</h2><p>备份含原始链接、文件内容、节点凭据、组合订阅及访问令牌，请妥善保管。导入只添加新订阅，跳过重复地址或令牌，不覆盖系统设置和缓存。</p>
  <div class="actions">${button('backup', '导出备份', 'download')}${button('import', '导入备份', 'upload')}</div><input hidden type="file" id="restore" accept="application/json,.json"></section></div></div>`
   const form = $('.settings')
   form.oninput = form.onchange = () => (form.dataset.dirty = 'true')
@@ -688,13 +714,15 @@ function settingsPage() {
     const file = e.target.files[0]
     if (!file) return
     try {
-      if (file.size > 64 * 1024 * 1024) throw Error('文件超过 64 MiB')
+      if (file.size > 320 * 1024 * 1024) throw Error('文件超过 320 MiB')
       const backup = JSON.parse(await file.text())
       if (backup?.version !== 1 || !Array.isArray(backup?.items) || backup.items.length > 30)
         throw Error('备份格式不正确')
       confirmAction(
         '导入订阅',
-        '即将导入 ' + backup.items.length + ' 条配置。请确认备份来自可信来源，启用的订阅会自动请求上游。',
+        '即将导入 ' +
+          backup.items.length +
+          ' 条来源及随附的节点和组合。请确认备份来自可信来源，启用的订阅会自动请求上游。',
         'restore',
       )
       modal.backup = backup
@@ -713,6 +741,8 @@ async function handle(b) {
     f = id ? get(id) : null,
     kind = b.closest('[data-kind]')?.dataset.kind
   const ref = f ? { id, rev: f.rev } : {}
+  if (act === 'lib-open') return library.open(f, kind)
+  if (act.startsWith('lib-')) return library.handle(b)
   switch (act) {
     case 'eye': {
       const p = $('#password')
@@ -732,6 +762,8 @@ async function handle(b) {
       break
     case 'nav': {
       if (page === b.dataset.page) break
+      if (['layers', 'link'].includes(b.dataset.page)) return library.open(null, null, b.dataset.page)
+      library.cancel()
       page = b.dataset.page
       filter = 'all'
       query = ''
@@ -830,7 +862,7 @@ async function handle(b) {
       confirmAction(
         act === 'delete' ? '删除订阅' : '重置链接',
         act === 'delete'
-          ? '将删除此订阅、所有缓存和更新日志，原链接立即失效。'
+          ? '将删除此订阅、所属节点、所有缓存和更新日志。原链接立即失效，组合订阅也将停止分发这些节点。'
           : '旧链接将立即失效，需要在所有设备上重新导入。',
         'do-' + act,
         `data-id="${id}"`,
@@ -874,7 +906,9 @@ async function handle(b) {
     case 'download': {
       const a = document.createElement('a')
       a.href = URL.createObjectURL(
-        new Blob([JSON.stringify(await api('backup'), null, 2)], { type: 'application/json' }),
+        new Blob([JSON.stringify({ ...(await api('backup')), library: await api('libraryBackup') })], {
+          type: 'application/json',
+        }),
       )
       a.download = 'ovo-' + new Date().toISOString().slice(0, 10) + '.backup.json'
       a.click()
@@ -887,12 +921,14 @@ async function handle(b) {
       break
     case 'restore': {
       const result = { added: 0 }
-      for (const item of modal.backup.items)
+      const snapshot = modal.backup
+      for (const item of snapshot.items)
         result.added += (await api('restore', { version: 1, items: [item] })).added
+      const imported = await library.restore(snapshot.library)
       modal.backup = null
       modal.close()
       await sync(true)
-      toast('已新增 ' + result.added + ' 条订阅')
+      toast('已新增 ' + result.added + ' 条来源' + imported)
       break
     }
   }
